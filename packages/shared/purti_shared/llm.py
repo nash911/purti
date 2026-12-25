@@ -12,8 +12,9 @@ from .config import Settings
 logger = logging.getLogger(__name__)
 litellm.suppress_debug_info = True
 
-# Sarvam 105B can spend tokens on reasoning, so a low limit could leave no room for the answer.
 MAX_TOKENS = 1024
+# Reasoning counts towards the limit, and with 1024 it sometimes left no room for the answer.
+MAX_TOKENS_WITH_REASONING = 4096
 TIMEOUT_SECONDS = 20
 
 
@@ -60,7 +61,8 @@ async def stream_chat(
 async def _complete(settings: Settings, messages: list[dict[str, Any]], **options: Any) -> Any:
     if settings.sarvam_api_key is None:
         raise RuntimeError("SARVAM_API_KEY is not set")
-    options = {"max_tokens": MAX_TOKENS, "timeout": TIMEOUT_SECONDS} | options
+    max_tokens = MAX_TOKENS_WITH_REASONING if settings.litellm_reasoning_effort else MAX_TOKENS
+    options = {"max_tokens": max_tokens, "timeout": TIMEOUT_SECONDS} | options
     models = [settings.litellm_model]
     if settings.litellm_fallback_model:
         models.append(settings.litellm_fallback_model)

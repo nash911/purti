@@ -63,6 +63,8 @@ def stream_twiml(settings: Settings, call_id: str, **parameters: str) -> str:
 
 
 def third_party_window_is_open(settings: Settings, now: datetime | None = None) -> bool:
+    if not settings.third_party_window_enforced:
+        return True
     current = (now or datetime.now(INDIA)).astimezone(INDIA).time()
     start, end = settings.demo_window_start_ist, settings.demo_window_end_ist
     if end == time(0, 0):

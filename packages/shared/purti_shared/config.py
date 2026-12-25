@@ -55,6 +55,8 @@ class Settings(BaseSettings):
     # When that person is available, in Indian time. An end of 00:00 means midnight.
     demo_window_start_ist: time = time(12, 0)
     demo_window_end_ist: time = time(0, 0)
+    # Turn off while developing, to place calls at any hour.
+    third_party_window_enforced: bool = True
 
     search_provider: Literal["tavily"] = "tavily"
     search_api_key: SecretStr | None = None

@@ -77,6 +77,14 @@ def test_calls_are_refused(dialled, changes, status):
     assert dialled == []
 
 
+def test_window_can_be_turned_off_for_development(dialled):
+    closed = {"demo_window_start_ist": time(3, 0), "demo_window_end_ist": time(3, 0)}
+    api = client(**closed, third_party_window_enforced=False)
+    body = {"call_id": str(uuid4())}
+    assert api.post("/internal/outbound-call", json=body, headers=TOKEN).status_code == 200
+    assert len(dialled) == 1
+
+
 @pytest.mark.parametrize(
     ("now", "is_open"), [((11, 59), False), ((12, 0), True), ((23, 59), True), ((0, 0), False)]
 )
