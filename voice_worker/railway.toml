@@ -1,0 +1,10 @@
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "voice_worker/Dockerfile"
+watchPatterns = ["voice_worker/**", "packages/**", "pyproject.toml", "poetry.lock"]
+
+[deploy]
+healthcheckPath = "/health"
+healthcheckTimeout = 120
+restartPolicyType = "ON_FAILURE"
+sleepApplication = false
