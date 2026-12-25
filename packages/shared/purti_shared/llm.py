@@ -1,0 +1,63 @@
+"""Sarvam 105B through LiteLLM."""
+
+import logging
+from collections.abc import AsyncIterator
+from typing import Any
+
+import litellm
+
+from .config import Settings
+
+logger = logging.getLogger(__name__)
+litellm.suppress_debug_info = True
+
+# Sarvam 105B can spend tokens on reasoning, so a low limit could leave no room for the answer.
+MAX_TOKENS = 1024
+TIMEOUT_SECONDS = 20
+
+
+async def chat(settings: Settings, messages: list[dict[str, Any]], **options: Any) -> str:
+    """Return the whole reply. `options` are passed to LiteLLM, e.g. `response_format`."""
+    response = await _complete(settings, messages, stream=False, **options)
+    return response.choices[0].message.content or ""
+
+
+async def stream_chat(
+    settings: Settings, messages: list[dict[str, Any]], **options: Any
+) -> AsyncIterator[Any]:
+    """Return OpenAI-style chunks as the reply is generated."""
+    return await _complete(
+        settings, messages, stream=True, stream_options={"include_usage": True}, **options
+    )
+
+
+async def _complete(settings: Settings, messages: list[dict[str, Any]], **options: Any) -> Any:
+    if settings.sarvam_api_key is None:
+        raise RuntimeError("SARVAM_API_KEY is not set")
+    options = {"max_tokens": MAX_TOKENS, "timeout": TIMEOUT_SECONDS} | options
+    models = [settings.litellm_model]
+    if settings.litellm_fallback_model:
+        models.append(settings.litellm_fallback_model)
+    for attempt, model in enumerate(models, start=1):
+        try:
+            return await litellm.acompletion(
+                model=model,
+                messages=messages,
+                api_key=settings.sarvam_api_key.get_secret_value(),
+                **_reasoning(settings, model),
+                **options,
+            )
+        except Exception as error:
+            if attempt == len(models):
+                raise
+            logger.warning("%s failed (%s), trying the fallback", model, type(error).__name__)
+
+
+def _reasoning(settings: Settings, model: str) -> dict[str, Any]:
+    if model != "sarvam/sarvam-105b":
+        return {}
+    if settings.litellm_reasoning_effort:
+        return {"reasoning_effort": settings.litellm_reasoning_effort}
+    # LiteLLM drops `reasoning_effort=None`, which would leave reasoning on. An explicit null
+    # in the request body is what turns it off.
+    return {"extra_body": {"reasoning_effort": None}}

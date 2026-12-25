@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from purti_shared.config import Settings, get_settings
 from purti_shared.db import ResilientStore, create_store
 
-from .routers import elders, health
+from .routers import elders, health, telephony
 
 
 def create_app(settings: Settings | None = None, store: ResilientStore | None = None) -> FastAPI:
@@ -35,23 +35,14 @@ def create_app(settings: Settings | None = None, store: ResilientStore | None = 
     app.state.store = store
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=_web_origins(settings),
+        allow_origins=settings.web_origins,
         allow_methods=["GET", "POST", "DELETE"],
         allow_headers=["Content-Type"],
     )
     app.include_router(health.router)
     app.include_router(elders.router)
+    app.include_router(telephony.router)
     return app
-
-
-def _web_origins(settings: Settings) -> list[str]:
-    origin = settings.public_web_url.rstrip("/")
-    origins = [origin]
-    if origin == "https://purti.tech":
-        origins.append("https://www.purti.tech")
-    if not settings.is_production:
-        origins += ["http://localhost:8080", "http://127.0.0.1:8080"]
-    return list(dict.fromkeys(origins))
 
 
 app = create_app()

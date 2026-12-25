@@ -13,10 +13,21 @@
     <h1>Purti</h1>
     <p class="tagline">Get everyday tasks done, just by talking.</p>
     <p>Purti is a voice assistant for Indian seniors. It explains official notices, looks things up and makes phone calls, in Kannada, Hindi and Indian English.</p>
-    <p class="soon">Coming soon.</p>
+    <div class="call">
+      <label for="language">Language to start in</label>
+      <select id="language">
+        <option value="kn-IN">ಕನ್ನಡ</option>
+        <option value="hi-IN">हिन्दी</option>
+        <option value="en-IN">English</option>
+      </select>
+      <button id="call" type="button">Call the agent</button>
+      <p id="call-status" role="status"></p>
+    </div>
+    <ol id="transcript" aria-label="Conversation"></ol>
     <p class="status" id="status" role="status">Checking service…</p>
   </main>
   <script src="/config.js"></script>
   <script src="/app.js"></script>
+  <script src="/call.js" type="module"></script>
 </body>
 </html>

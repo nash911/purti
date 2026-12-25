@@ -1,21 +1,28 @@
 """Purti voice worker: runs the voice agent for browser and phone calls."""
 
 import logging
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from loguru import logger as pipecat_logger
 
 from purti_shared.config import Settings, get_settings
 from purti_shared.db import ResilientStore, create_store
 
-# Imported at startup so the first call does not wait for the audio models' libraries.
-from . import pipeline  # noqa: F401
+from .calls import router
 
 
 def create_app(settings: Settings | None = None, store: ResilientStore | None = None) -> FastAPI:
     settings = settings or get_settings()
     logging.basicConfig(level=settings.log_level.upper())
+    # These log every request, which buries what matters.
+    for name in ("httpx", "LiteLLM"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+    # Pipecat's debug logs contain what people say, so never go below INFO.
+    pipecat_logger.remove()
+    pipecat_logger.add(sys.stderr, level="INFO")
     store = store or create_store(settings)
 
     @asynccontextmanager
@@ -27,6 +34,8 @@ def create_app(settings: Settings | None = None, store: ResilientStore | None = 
     app = FastAPI(title="Purti voice worker", lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.settings = settings
     app.state.store = store
+    app.state.active_calls = 0
+    app.include_router(router)
 
     @app.get("/health")
     async def health() -> dict[str, str]:

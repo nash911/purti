@@ -42,8 +42,52 @@ h1 {
   font-size: 1.5rem;
 }
 
-.soon {
+.call label {
+  display: block;
+  font-size: 1rem;
+}
+
+.call select {
+  font: inherit;
+  padding: 0.5rem;
+}
+
+.call button {
+  display: block;
+  width: 100%;
+  margin-top: 1rem;
+  padding: 1rem;
+  border: 0;
+  border-radius: 0.75rem;
+  background: var(--accent);
+  color: var(--bg);
+  font: inherit;
   font-weight: 600;
+  cursor: pointer;
+}
+
+.call button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+#call-status {
+  min-height: 1.6em;
+}
+
+#transcript {
+  padding: 0;
+  list-style: none;
+}
+
+#transcript li {
+  margin-bottom: 0.75rem;
+}
+
+#transcript .speaker {
+  display: block;
+  color: var(--muted);
+  font-size: 0.9rem;
 }
 
 .status {
