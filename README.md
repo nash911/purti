@@ -4,9 +4,9 @@
 
 Built for the Sarvam Year-End Hackathon 2026, "Stop Procrastinating" track.
 
-Official notices, clinic calls and travel checks get put off because apps and English forms are exhausting. Purti is being built to take a spoken request in Kannada, Hindi, Indian English or a mix of them, and then explain the notice, look up the answer or make the phone call.
+Official notices, clinic calls and travel checks get put off because apps and English forms are exhausting. Purti takes a spoken request in Kannada, Hindi, Indian English or a mix of them, then explains the notice, looks up the answer or makes the phone call.
 
-> **Status:** in development. You can hold a spoken conversation in the browser or by phone. Web search, outbound calls, memory and document help come next.
+> **Status:** in development. Purti can talk in the browser or by phone, search the web, phone a place for you, explain a notice you read aloud, and remember you between calls. The live demo panel, callbacks and document uploads come next.
 
 ## How it is built
 
@@ -24,11 +24,19 @@ Official notices, clinic calls and travel checks get put off because apps and En
 | Product | Used for |
 |---|---|
 | Saaras (`saaras:v4`) | Recognising speech live, and detecting its language |
-| Sarvam 105B (`sarvam-105b`, through LiteLLM) | Deciding what to say |
+| Sarvam 105B (`sarvam-105b`, through LiteLLM) | Deciding what to say and which tools to use |
 | Bulbul (`bulbul:v4-flash`) | Speaking, with a separate voice for each language |
-| Sarvam Translate (`sarvam-translate:v1`) | Translating official notices (coming next) |
+| Sarvam Translate (`sarvam-translate:v1`) | Translating official notices |
 
 Browser and phone calls run through the same pipeline: caller → Saaras → Sarvam 105B → Bulbul → caller. Purti follows the caller between Kannada, Hindi and English during a call, waits through pauses, and stops when interrupted.
+
+**There is no list of supported tasks.** The agent gets principles (`voice_worker/worker/prompts/`) and a few general tools (`voice_worker/worker/tools/`) that it combines as needed. Some rules are enforced in code, not left to the model:
+
+- **It cannot choose whom to dial.** Its phone tool takes no number, and the api only calls `WOZ_THIRD_PARTY_NUMBER`: a person who plays the clinic, shop or helpline in the demo. This works from 12 noon to midnight, Indian time.
+- **It asks first.** Phone calls and saving health details are refused unless Purti has asked a question and the caller has answered.
+- **Memories stay private.** Each browser gets its own copy of the demo persona, and callers with a hidden number are never remembered. "Forget me" deletes everything saved, including past transcripts.
+
+Purti's phone calls and the caller's own call share one process, so run a single `voice-worker` instance.
 
 **If the database goes down,** calls carry on. Recent data is read from memory, and writes are queued and replayed once it is back.
 
@@ -70,12 +78,18 @@ You can also paste `db/schema.sql` into the Supabase SQL editor. To update an ex
 
 Row-level security is on for every table with no public policies, so only the server-side key can read data.
 
+## Set up web search
+
+Get a key from [Tavily](https://tavily.com) and set `SEARCH_API_KEY`. Without one, Purti offers to phone the place instead.
+
 ## Set up phone calls
 
 Buy a Twilio number with voice, set `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` and `INTERNAL_API_TOKEN`, then point the number at your deployed api (both with HTTP POST):
 
 - **A call comes in:** `https://<your api>/telephony/inbound`
 - **Call status changes:** `https://<your api>/telephony/status`
+
+To let Purti phone places, also set `PURTI_PHONE_NUMBER` (your Twilio number) and `WOZ_THIRD_PARTY_NUMBER`.
 
 `PUBLIC_API_URL` must match that address exactly, because Twilio's signature covers it.
 
