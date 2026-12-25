@@ -2,9 +2,11 @@ from xml.etree import ElementTree
 
 import pytest
 from fastapi.testclient import TestClient
+from test_db import FakeBackend
 from twilio.request_validator import RequestValidator
 
 from app.main import create_app
+from app.routers.telephony import _elder_with_number
 from purti_shared.config import Settings
 from purti_shared.db import ResilientStore
 from purti_shared.stream_tokens import create_stream_token, is_valid_stream_token
@@ -52,6 +54,17 @@ async def test_inbound_call_connects_to_the_voice_worker(post, settings, store):
     assert parameters["language"] == "hi-IN"
     assert (call["elder_id"], call["channel"]) == (elder["id"], "phone_inbound")
     assert (call["caller_number"], call["external_attempt_id"]) == (FORM["From"], "CA1")
+
+
+async def test_unknown_callers_get_a_profile_unless_the_database_is_down(settings):
+    """An in-memory store looks the same as an outage: the caller may already have a profile."""
+    assert await _elder_with_number(ResilientStore(None), FORM["From"]) is None
+
+    store = ResilientStore(FakeBackend())
+    first = await _elder_with_number(store, FORM["From"])
+    assert await _elder_with_number(store, FORM["From"]) == first
+    for hidden in ("+266696687", "anonymous", ""):
+        assert await _elder_with_number(store, hidden) is None
 
 
 def test_requests_not_signed_by_twilio_are_refused(post):

@@ -1,0 +1,229 @@
+import json
+from uuid import uuid4
+
+import httpx
+import pytest
+from pydantic import SecretStr
+
+from purti_shared.config import Settings
+from purti_shared.db import ResilientStore
+from purti_shared.documents import Explanation
+from worker.agent import with_reminder
+from worker.memory import load_context, save_takeaways, visitor_elder
+from worker.outbound import Errand, OutboundCalls
+from worker.session import elder_prompt, elder_toolbox, reminder
+from worker.state import Call
+from worker.tools.registry import MAX_TOOL_USES_PER_TURN
+
+ELDER = "00000000-0000-0000-0000-000000000001"
+
+
+@pytest.fixture
+def settings():
+    return Settings(internal_api_token="internal", public_api_url="http://api.test")
+
+
+@pytest.fixture
+async def call():
+    store = ResilientStore(None)
+    await store.insert("elders", {"id": ELDER, "full_name": "Test Elder", "city": "Mysuru"})
+    call = Call(id=str(uuid4()), session_id="s", language="kn-IN", store=store, elder_id=ELDER)
+    await store.insert("calls", {"id": call.id, "elder_id": ELDER, "started_at": "2026-12-25"})
+    say(call, "agent", "Namaste. How can I help?")
+    return call
+
+
+@pytest.fixture
+def outbound(settings):
+    return OutboundCalls(settings)
+
+
+def say(call, role, text):
+    call.transcript.append({"role": role, "text": text})
+
+
+async def rows(call, table):
+    await call.finish_saving()
+    return (await call.store.fetch(table)).rows
+
+
+CALL = {"who": "City Hospital", "question": "OPD hours?", "speak": "kn-IN", "elder_agreed": True}
+
+
+async def test_a_phone_call_needs_a_question_and_an_answer_first(call, settings, outbound):
+    outbound._dial = lambda _: pytest.fail("dialled without permission")
+    toolbox = elder_toolbox(call, settings, outbound)
+    say(call, "elder", "Call the hospital")
+    assert "error" in await toolbox.execute("make_phone_call", CALL)
+    say(call, "agent", "I can call them.")
+    say(call, "elder", "Mm")
+    assert "error" in await toolbox.execute("make_phone_call", CALL)
+
+
+async def test_a_phone_call_reports_back(call, settings, outbound):
+    async def dial(_):
+        return "+00 ••• 000", None
+
+    news = []
+
+    async def notify(text):
+        news.append(text)
+
+    outbound._dial, call.notify = dial, notify
+    toolbox = elder_toolbox(call, settings, outbound)
+    say(call, "elder", "Call the hospital")
+    say(call, "agent", "Shall I call them now?")
+    say(call, "elder", "Yes")
+    assert (await toolbox.execute("make_phone_call", CALL))["status"] == "ringing"
+    assert "error" in await toolbox.execute("make_phone_call", CALL)  # One at a time.
+
+    [running] = outbound._calls.values()
+    running.answered.set()
+    running.finish("Open 9 to 1.")
+    for task in list(outbound._tasks):
+        await task
+    assert "Open 9 to 1." in news[0]
+    assert outbound.get(running.id) is None
+    leg = (await call.store.fetch("calls", {"id": running.id})).rows[0]
+    assert (leg["parent_call_id"], leg["outbound_target_label"]) == (call.id, "City Hospital")
+
+
+async def test_hanging_up_ends_the_errand(call, outbound):
+    async def dial(_):
+        return "+00", None
+
+    outbound._dial = dial
+    call.notify = lambda _: pytest.fail("the elder has gone")
+    await outbound.start(call, Errand("Shop", "Open?", "hi-IN"))
+    [running] = outbound._calls.values()
+    outbound.end_all_for(call)
+    for task in list(outbound._tasks):
+        await task
+    assert running.hang_up.is_set()
+
+
+async def test_the_api_is_never_given_a_number(call, outbound, monkeypatch):
+    seen = []
+
+    async def post(_self, url, **kwargs):
+        seen.append(kwargs["json"])
+        return httpx.Response(409, json={"detail": "outside_window"})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    result = await outbound.start(call, Errand("Call +15005550006", "Open?", "hi-IN"))
+    assert list(seen[0]) == ["call_id"]
+    assert "12 noon" in result["error"]
+
+
+async def test_health_details_need_permission(call, settings, outbound):
+    toolbox = elder_toolbox(call, settings, outbound)
+    note = {"content": "Takes a demo tablet", "kind": "health", "elder_agreed": True}
+    say(call, "elder", "I take a tablet, remember it")
+    assert "error" in await toolbox.execute("remember", note)
+    say(call, "agent", "May I remember this for next time?")
+    say(call, "elder", "Yes")
+    assert await toolbox.execute("remember", note) == {"saved": True}
+    assert len(await rows(call, "memory_notes")) == 1
+    # The log must not hold what was refused.
+    assert "tablet" not in json.dumps(await rows(call, "tool_calls"))
+
+
+async def test_forgetting_deletes_everything(call, settings, outbound):
+    store = call.store
+    await store.insert("memory_notes", {"elder_id": ELDER, "content": "x"})
+    await store.insert("memory_notes", {"elder_id": "someone-else", "content": "y"})
+    await store.insert("documents", {"elder_id": ELDER})
+    await store.insert("call_events", {"call_id": call.id, "text": "private"})
+    toolbox = elder_toolbox(call, settings, outbound)
+    assert (await toolbox.execute("forget_everything", {}))["forgotten"]
+    assert [note["content"] for note in await rows(call, "memory_notes")] == ["y"]
+    assert await rows(call, "documents") == []
+    assert "private" not in json.dumps(await rows(call, "call_events"))
+    assert await load_context(call) == ""
+    say(call, "elder", "Something new")
+    await save_takeaways(call, settings, "")  # Would fail loudly if it called the model.
+
+
+async def test_bad_arguments_and_failures_never_raise(call, settings, outbound, monkeypatch):
+    async def broken(*_):
+        raise ConnectionError
+
+    monkeypatch.setattr("worker.tools.documents.explain_notice", broken)
+    toolbox = elder_toolbox(call, settings, outbound)
+    for name, arguments in [
+        ("no_such_tool", {}),
+        ("remember", {"content": "x"}),
+        ("remember", {"content": "x", "kind": "gossip"}),
+        ("remember", {"content": "x", "kind": "fact", "phone": "1"}),
+        ("explain_document", {"document_text": "Pay", "explain_in": "kn-IN"}),
+    ]:
+        toolbox.new_turn()
+        assert "error" in await toolbox.execute(name, arguments)
+    assert toolbox.running == 0
+
+
+async def test_tools_per_turn_are_limited(call, settings, outbound):
+    toolbox = elder_toolbox(call, settings, outbound)
+    for _ in range(MAX_TOOL_USES_PER_TURN):
+        assert "error" not in await toolbox.execute("look_back", {})
+    assert "error" in await toolbox.execute("look_back", {})
+    toolbox.new_turn()
+    assert "error" not in await toolbox.execute("look_back", {})
+
+
+async def test_documents_are_explained_and_saved(call, settings, outbound, monkeypatch):
+    async def explain(_settings, text, language):
+        assert (text, language) == ("Submit by 31 January", "hi-IN")
+        return Explanation(plain_summary="A form", action_required="Submit", deadline="x"), "अनुवाद"
+
+    monkeypatch.setattr("worker.tools.documents.explain_notice", explain)
+    toolbox = elder_toolbox(call, settings, outbound)
+    arguments = {"document_text": "Submit by 31 January", "explain_in": "hi-IN"}
+    assert (await toolbox.execute("explain_document", arguments))["deadline"] == "x"
+    [document] = await rows(call, "documents")
+    assert (document["source"], document["translated_text"]) == ("read_aloud", "अनुवाद")
+
+
+async def test_search_is_only_offered_when_configured(call, settings, outbound, monkeypatch):
+    without = elder_toolbox(call, settings, outbound)
+    assert "web_search" not in without
+    assert "cannot search" in elder_prompt("", without)
+
+    async def post(_self, _url, **kwargs):
+        assert kwargs["headers"]["Authorization"] == "Bearer key"
+        page = {"title": "T", "content": "C" * 5000, "url": "U"}
+        request = httpx.Request("POST", "http://search.test")
+        return httpx.Response(200, json={"results": [page]}, request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    with_key = settings.model_copy(update={"search_api_key": SecretStr("key")})
+    result = await elder_toolbox(call, with_key, outbound).execute("web_search", {"query": "q"})
+    assert len(result["results"][0]["text"]) == 900
+
+
+async def test_each_visitor_has_a_private_copy_of_the_demo_elder(settings):
+    store = ResilientStore(None)
+    demo = settings.demo_elder_id
+    await store.insert("elders", {"id": demo, "full_name": "Demo"})
+    await store.insert("memory_notes", {"id": "n1", "elder_id": demo, "content": "seeded"})
+    first = await visitor_elder(store, settings, "session-one")
+    second = await visitor_elder(store, settings, "session-two")
+    assert len({first, second, demo}) == 3
+    assert await visitor_elder(store, settings, "session-one") == first
+    notes = (await store.fetch("memory_notes", {"elder_id": first})).rows
+    assert [note["content"] for note in notes] == ["seeded"]
+
+
+def test_reading_english_aloud_does_not_change_the_reply_language(call):
+    call.heard("kn-IN")
+    call.heard("en-IN")
+    assert "reply in Kannada" in reminder(call)
+    call.indian_language = None
+    assert reminder(call).startswith("Reply in English.")
+
+
+def test_reminder_goes_to_the_last_user_message_only():
+    messages = [{"role": "user", "content": "a"}, {"role": "tool", "content": "b"}]
+    noted = with_reminder(messages, "note")
+    assert "note" in noted[0]["content"]
+    assert messages[0]["content"] == "a"
