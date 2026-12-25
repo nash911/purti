@@ -12,6 +12,10 @@ dependencies = [
   "pydantic-settings>=2",
   "supabase>=2",
   "httpx",
+  "litellm (>=1.112.0)",
+  "sarvamai (>=0.1.28)",
+  "twilio (>=9)",
+  "python-multipart (>=0.0.37,<0.0.38)",
 ]
 
 [tool.poetry]
@@ -41,6 +45,9 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "ASYNC"]
+
+[tool.ruff.lint.per-file-ignores]
+"scripts/*" = ["ASYNC110"]  # Simple polling is fine in a test tool.
 
 [tool.ruff.lint.isort]
 known-first-party = ["app", "purti_shared", "worker"]

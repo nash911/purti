@@ -29,6 +29,7 @@ EventType = Literal[
     "error",
     "system",
 ]
+Language = Literal["kn-IN", "hi-IN", "en-IN"]
 Speaker = Literal["elder", "agent", "third_party", "ivr", "system"]
 
 

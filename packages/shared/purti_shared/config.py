@@ -1,6 +1,7 @@
 """Settings shared by every Purti service, read from environment variables or `.env`."""
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -17,6 +18,7 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     public_web_url: str = "http://localhost:8080"
     public_api_url: str = "http://localhost:8000"
+    public_voice_ws_url: str = "ws://localhost:8001"
 
     supabase_url: str | None = None
     supabase_service_role_key: SecretStr | None = Field(
@@ -29,11 +31,22 @@ class Settings(BaseSettings):
     sarvam_api_key: SecretStr | None = None
     sarvam_stt_model: str = "saaras:v4"
     sarvam_tts_model: str = "bulbul:v4-flash"
-    # Unset means the voice service's own default speaker.
-    sarvam_tts_speaker_kn: str | None = None
-    sarvam_tts_speaker_hi: str | None = None
-    sarvam_tts_speaker_en_in: str | None = None
+    sarvam_tts_speaker_kn: str = "chaitra_kn_conversation"
+    sarvam_tts_speaker_hi: str = "shalini_hi_companion"
+    sarvam_tts_speaker_en_in: str = "shalini_en_companion"
+    sarvam_translate_model: str = "sarvam-translate:v1"
+    litellm_model: str = "sarvam/sarvam-105b"
+    litellm_fallback_model: str | None = "sarvam/sarvam-105b-conversations"
+    # Unset turns reasoning off, which makes replies start about four times sooner.
+    litellm_reasoning_effort: Literal["low", "medium", "high"] | None = None
     tts_pace: float = Field(default=0.9, ge=0.5, le=2.0)
+
+    twilio_account_sid: str | None = None
+    twilio_auth_token: SecretStr | None = None
+
+    # Limits what one abusive visitor can cost.
+    max_concurrent_calls: int = Field(default=20, ge=1)
+    max_call_seconds: int = Field(default=15 * 60, ge=60)
 
     # Seniors pause mid-sentence, so wait this long before ending their turn.
     end_of_turn_silence_ms: int = Field(default=2500, ge=500, le=5000)
@@ -41,6 +54,17 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.app_env.lower() == "production"
+
+    @property
+    def web_origins(self) -> list[str]:
+        """Sites whose pages may use the api and start browser calls."""
+        origin = self.public_web_url.rstrip("/")
+        origins = [origin]
+        if origin == "https://purti.tech":
+            origins.append("https://www.purti.tech")
+        if not self.is_production:
+            origins += ["http://localhost:8080", "http://127.0.0.1:8080"]
+        return list(dict.fromkeys(origins))
 
 
 @lru_cache
