@@ -70,7 +70,9 @@ create table if not exists calls (
   transcript jsonb not null default '[]'::jsonb,   -- [{"role":"elder|agent|third_party","text":"...","lang":"kn-IN","t":...}]
   summary text,
   tasks_completed jsonb not null default '[]'::jsonb,
-  created_at timestamptz not null default now()
+  created_at timestamptz not null default now(),
+  outbound_target_label text,             -- e.g. "City Hospital reception"
+  outbound_display_number text            -- masked number shown to judges
 );
 create index if not exists idx_calls_elder_started on calls(elder_id, started_at desc);
 create index if not exists idx_calls_session on calls(session_id);
@@ -128,6 +130,18 @@ create table if not exists documents (
 );
 create index if not exists idx_documents_elder on documents(elder_id, created_at desc);
 
+create table if not exists tool_calls (
+  id uuid primary key default gen_random_uuid(),
+  call_id uuid references calls(id) on delete cascade,
+  tool_name text not null,
+  arguments jsonb not null default '{}'::jsonb,
+  result jsonb,
+  ok boolean,
+  latency_ms integer,
+  created_at timestamptz not null default now()
+);
+create index if not exists idx_tool_calls_call on tool_calls(call_id, created_at);
+
 -- ---------- Security, realtime and permissions ----------
 
 alter table elders enable row level security;
@@ -137,6 +151,7 @@ alter table calls enable row level security;
 alter table call_events enable row level security;
 alter table emergency_flags enable row level security;
 alter table documents enable row level security;
+alter table tool_calls enable row level security;
 -- No policies for anon/authenticated: only the service role (backend) can access.
 
 -- Expose call_events to Supabase Realtime for server-side listeners. Safe to run twice.
@@ -168,7 +183,7 @@ end $$;
 
 -- Fictional demo persona. No real personal data, no Aadhaar/pension IDs.
 insert into elders (id, full_name, phone_e164, preferred_language, city, medications, notes)
-values ('00000000-0000-0000-0000-00000000de30'::uuid, 'Lakshmi (demo)', null, 'kn-IN', 'Bengaluru',
+values ('00000000-0000-0000-0000-00000000de30'::uuid, 'Lakshmamma', null, 'kn-IN', 'Bengaluru',
         '[{"name":"demo BP tablet","schedule":"morning"}]'::jsonb,
         'Demo persona for hackathon judges')
 on conflict (id) do nothing;
@@ -176,5 +191,12 @@ on conflict (id) do nothing;
 insert into family_contacts (elder_id, name, relation, preferred_language, is_emergency_contact)
 select '00000000-0000-0000-0000-00000000de30'::uuid, 'Demo Daughter', 'daughter', 'hi-IN', true
 where not exists (select 1 from family_contacts where elder_id = '00000000-0000-0000-0000-00000000de30'::uuid);
+
+insert into memory_notes (id, elder_id, kind, content, language) values
+  ('00000000-0000-0000-0000-0000000de301'::uuid, '00000000-0000-0000-0000-00000000de30'::uuid,
+   'question_answer', 'Last time she asked what her pension letter meant. It asked for a life certificate.', 'en-IN'),
+  ('00000000-0000-0000-0000-0000000de302'::uuid, '00000000-0000-0000-0000-00000000de30'::uuid,
+   'preference', 'Prefers short answers, spoken slowly.', 'en-IN')
+on conflict (id) do nothing;
 
 commit;

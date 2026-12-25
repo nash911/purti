@@ -1,5 +1,6 @@
 """Settings shared by every Purti service, read from environment variables or `.env`."""
 
+from datetime import time
 from functools import lru_cache
 from typing import Literal
 
@@ -37,12 +38,26 @@ class Settings(BaseSettings):
     sarvam_translate_model: str = "sarvam-translate:v1"
     litellm_model: str = "sarvam/sarvam-105b"
     litellm_fallback_model: str | None = "sarvam/sarvam-105b-conversations"
+    # Fills in structured answers far more reliably than sarvam-105b (10 of 10 against 9 of 10
+    # with a JSON schema), and three times as fast.
+    litellm_structured_model: str = "sarvam/sarvam-105b-conversations"
     # Unset turns reasoning off, which makes replies start about four times sooner.
     litellm_reasoning_effort: Literal["low", "medium", "high"] | None = None
     tts_pace: float = Field(default=0.9, ge=0.5, le=2.0)
 
     twilio_account_sid: str | None = None
     twilio_auth_token: SecretStr | None = None
+    purti_phone_number: str | None = None
+
+    # The only number the agent can call: a person who plays the clinic, shop or helpline.
+    woz_third_party_number: SecretStr | None = None
+    max_third_party_calls_per_hour: int = Field(default=20, ge=0)
+    # When that person is available, in Indian time. An end of 00:00 means midnight.
+    demo_window_start_ist: time = time(12, 0)
+    demo_window_end_ist: time = time(0, 0)
+
+    search_provider: Literal["tavily"] = "tavily"
+    search_api_key: SecretStr | None = None
 
     # Limits what one abusive visitor can cost.
     max_concurrent_calls: int = Field(default=20, ge=1)
