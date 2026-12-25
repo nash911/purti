@@ -1,0 +1,50 @@
+[project]
+name = "purti"
+version = "0.1.0"
+description = "Purti (purti.tech): a voice-first agentic assistant for Indian senior citizens"
+authors = [{ name = "Avinash Ranganath", email = "nash911@gmail.com" }]
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+  "pydantic>=2",
+  "pydantic-settings>=2",
+  "supabase>=2",
+  "httpx",
+]
+
+[tool.poetry]
+packages = [
+  { include = "purti_shared", from = "packages/shared" },
+  { include = "app", from = "backend" },
+  { include = "worker", from = "voice_worker" },
+]
+
+# Only the voice-worker image installs this group; it keeps the api image small.
+[tool.poetry.group.voice.dependencies]
+pipecat-ai = { version = ">=1.18,<2", extras = ["sarvam", "silero", "websocket"] }
+
+[tool.poetry.group.dev.dependencies]
+pytest = "*"
+pytest-asyncio = "*"
+ruff = "*"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "ASYNC"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app", "purti_shared", "worker"]
+
+[build-system]
+requires = ["poetry-core>=2.0"]
+build-backend = "poetry.core.masonry.api"

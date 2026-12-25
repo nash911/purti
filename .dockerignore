@@ -1,0 +1,8 @@
+*
+!pyproject.toml
+!poetry.lock
+!packages
+!backend
+!voice_worker
+!frontend
+**/__pycache__
