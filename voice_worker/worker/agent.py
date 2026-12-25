@@ -1,8 +1,7 @@
 """Purti's reasoning: Sarvam 105B through LiteLLM, as a Pipecat service."""
 
 import inspect
-from collections.abc import AsyncIterator
-from pathlib import Path
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from openai import NotGiven
@@ -13,15 +12,16 @@ from pipecat.services.openai.llm import OpenAILLMService
 from purti_shared.config import Settings
 from purti_shared.llm import stream_chat
 
-SYSTEM_PROMPT = (Path(__file__).parent / "prompts" / "system_prompt.md").read_text("utf-8")
-
 
 class LiteLLMService(OpenAILLMService):
     """Pipecat handles streaming, interruptions and tool calls. LiteLLM makes the request."""
 
     supports_developer_role = False
 
-    def __init__(self, settings: Settings, system_prompt: str = SYSTEM_PROMPT):
+    def __init__(
+        self, settings: Settings, system_prompt: str, reminder: Callable[[], str] | None = None
+    ):
+        """`reminder` is added to every request, after the conversation, and never saved."""
         # The parent requires a key, but its own OpenAI client is never used.
         super().__init__(
             api_key="unused",
@@ -30,6 +30,7 @@ class LiteLLMService(OpenAILLMService):
             ),
         )
         self._purti_settings = settings
+        self._reminder = reminder
 
     async def get_chat_completions(self, context: LLMContext):
         params = await self.get_llm_adapter().get_llm_invocation_params(
@@ -42,7 +43,22 @@ class LiteLLMService(OpenAILLMService):
             for key, value in params.items()
             if key != "messages" and value and not isinstance(value, NotGiven)
         }
-        return _chunks(await stream_chat(self._purti_settings, params["messages"], **options))
+        messages = params["messages"]
+        if self._reminder:
+            messages = with_reminder(messages, self._reminder())
+        return _chunks(await stream_chat(self._purti_settings, messages, **options))
+
+
+def with_reminder(messages: list[dict[str, Any]], reminder: str) -> list[dict[str, Any]]:
+    """Add a note to the last thing the elder said, where the model pays most attention."""
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if message["role"] == "user" and isinstance(message["content"], str):
+            noted = message | {
+                "content": f"{message['content']}\n\n[Note from the system: {reminder}]"
+            }
+            return [*messages[:index], noted, *messages[index + 1 :]]
+    return messages
 
 
 async def _chunks(stream: Any) -> AsyncIterator[ChatCompletionChunk]:

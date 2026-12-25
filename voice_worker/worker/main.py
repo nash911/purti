@@ -12,6 +12,7 @@ from purti_shared.config import Settings, get_settings
 from purti_shared.db import ResilientStore, create_store
 
 from .calls import router
+from .outbound import OutboundCalls
 
 
 def create_app(settings: Settings | None = None, store: ResilientStore | None = None) -> FastAPI:
@@ -35,6 +36,7 @@ def create_app(settings: Settings | None = None, store: ResilientStore | None = 
     app.state.settings = settings
     app.state.store = store
     app.state.active_calls = 0
+    app.state.outbound = OutboundCalls(settings)
     app.include_router(router)
 
     @app.get("/health")

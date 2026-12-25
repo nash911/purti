@@ -2,8 +2,10 @@
 
 from dataclasses import dataclass
 
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams
+from pipecat.frames.frames import BotStartedSpeakingFrame, BotStoppedSpeakingFrame, Frame
 from pipecat.observers.user_bot_latency_observer import UserBotLatencyObserver
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
@@ -12,7 +14,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
     LLMUserAggregatorParams,
 )
-from pipecat.processors.frame_processor import FrameProcessor
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.sarvam.stt import SarvamRealtimeSTTService
 from pipecat.services.sarvam.tts import SarvamTTSService
 from pipecat.transports.base_transport import BaseTransport
@@ -27,7 +29,7 @@ from purti_shared.config import Settings
 from purti_shared.models import Language
 from purti_shared.sarvam_speech import speaker_for
 
-from .language import LanguageFollower
+from .language import LanguageFollower, VoiceFollower
 
 
 @dataclass(frozen=True)
@@ -41,14 +43,16 @@ BROWSER_AUDIO = AudioFormat(input_rate=16000, output_rate=24000)
 PHONE_AUDIO = AudioFormat(input_rate=8000, output_rate=8000)
 
 
-def build_stt(settings: Settings, audio: AudioFormat) -> SarvamRealtimeSTTService:
+def build_stt(
+    settings: Settings, audio: AudioFormat, silence_ms: int | None = None
+) -> SarvamRealtimeSTTService:
     return SarvamRealtimeSTTService(
         api_key=_sarvam_key(settings),
         sample_rate=audio.input_rate,
         settings=SarvamRealtimeSTTService.Settings(
             model=settings.sarvam_stt_model,
             language=None,  # Detect it for each utterance, so elders can switch languages.
-            silence_duration_ms=settings.end_of_turn_silence_ms,
+            silence_duration_ms=silence_ms or settings.end_of_turn_silence_ms,
         ),
     )
 
@@ -67,11 +71,29 @@ def build_tts(settings: Settings, audio: AudioFormat, language: Language) -> Sar
     )
 
 
+class SpeakingMonitor(FrameProcessor):
+    """Sits just before the output and knows whether Purti can be heard speaking."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.agent_is_speaking = False
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        if isinstance(frame, BotStartedSpeakingFrame):
+            self.agent_is_speaking = True
+        elif isinstance(frame, BotStoppedSpeakingFrame):
+            self.agent_is_speaking = False
+        await self.push_frame(frame, direction)
+
+
 @dataclass(frozen=True)
 class CallPipeline:
     worker: PipelineWorker
     aggregators: LLMContextAggregatorPair
     language: LanguageFollower
+    voice: VoiceFollower
+    speaking: SpeakingMonitor
     latency: UserBotLatencyObserver
 
 
@@ -82,12 +104,14 @@ def build_pipeline(
     *,
     audio: AudioFormat,
     language: Language,
+    tools: ToolsSchema | None = None,
+    silence_ms: int | None = None,
 ) -> CallPipeline:
     """Assemble one call's pipeline."""
     # Saaras decides when a turn ends. Local voice detection also starts turns, because it
     # notices an interruption sooner.
     aggregators = LLMContextAggregatorPair(
-        LLMContext(),
+        LLMContext(tools=tools) if tools else LLMContext(),
         user_params=LLMUserAggregatorParams(
             # The default volume threshold is slow to notice quiet speakers.
             vad_analyzer=SileroVADAnalyzer(params=VADParams(min_volume=0.4)),
@@ -97,16 +121,20 @@ def build_pipeline(
             ),
         ),
     )
-    follower = LanguageFollower(settings, language)
+    follower = LanguageFollower(language)
+    voice = VoiceFollower(settings, language)
+    speaking = SpeakingMonitor()
     latency = UserBotLatencyObserver()
     pipeline = Pipeline(
         [
             transport.input(),
-            build_stt(settings, audio),
+            build_stt(settings, audio, silence_ms),
             follower,
             aggregators.user(),
             llm,
+            voice,
             build_tts(settings, audio, language),
+            speaking,
             transport.output(),
             aggregators.assistant(),
         ]
@@ -119,7 +147,7 @@ def build_pipeline(
         observers=[latency],
         enable_rtvi=False,
     )
-    return CallPipeline(worker, aggregators, follower, latency)
+    return CallPipeline(worker, aggregators, follower, voice, speaking, latency)
 
 
 def _sarvam_key(settings: Settings) -> str:

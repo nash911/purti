@@ -24,8 +24,11 @@ from purti_shared.stream_tokens import is_valid_stream_token
 
 from .browser_audio import BrowserSerializer
 from .language import SUPPORTED
+from .memory import visitor_elder
+from .outbound import OutboundCalls
 from .pipeline import BROWSER_AUDIO, PHONE_AUDIO
-from .session import Call, run_call
+from .session import run_elder_call, run_outbound_call
+from .state import Call
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -51,19 +54,25 @@ async def browser_call(websocket: WebSocket, session_id: str, language: str = "k
     async with _call_slot(websocket) as available:
         if not available:
             return
-        call = Call(id=str(uuid4()), session_id=session_id, language=_supported(language))
+        call = Call(
+            id=str(uuid4()),
+            session_id=session_id,
+            language=_supported(language),
+            store=store,
+            elder_id=await visitor_elder(store, settings, session_id),
+        )
         await store.insert(
             "calls",
             {
                 "id": call.id,
                 "session_id": session_id,
-                "elder_id": settings.demo_elder_id,
+                "elder_id": call.elder_id,
                 "channel": "browser",
                 "started_at": datetime.now(UTC).isoformat(),
             },
         )
         transport = _transport(websocket, BrowserSerializer(), settings)
-        await run_call(call, transport, BROWSER_AUDIO, settings, store)
+        await run_elder_call(call, transport, BROWSER_AUDIO, settings, websocket.app.state.outbound)
 
 
 @router.websocket("/ws/telephony/{call_id}")
@@ -86,10 +95,8 @@ async def phone_call(websocket: WebSocket, call_id: UUID) -> None:
     async with _call_slot(websocket) as available:
         if not available:
             return
-        language = _supported(parameters.get("language"))
-        call = Call(id=str(call_id), session_id=str(call_id), language=language)
         await store.update(
-            "calls", {"id": call.id}, {"external_interaction_id": stream["stream_id"]}
+            "calls", {"id": str(call_id)}, {"external_interaction_id": stream["stream_id"]}
         )
         serializer = TwilioFrameSerializer(
             stream_sid=stream["stream_id"],
@@ -102,7 +109,21 @@ async def phone_call(websocket: WebSocket, call_id: UUID) -> None:
             ),
         )
         transport = _transport(websocket, serializer, settings)
-        await run_call(call, transport, PHONE_AUDIO, settings, store)
+        outbound: OutboundCalls = websocket.app.state.outbound
+        if parameters.get("kind") == "third_party":
+            if errand := outbound.get(str(call_id)):
+                await run_outbound_call(errand, transport, PHONE_AUDIO, settings)
+            else:  # The elder hung up while it was ringing.
+                await _close(websocket, _REJECTED)
+            return
+        call = Call(
+            id=str(call_id),
+            session_id=str(call_id),
+            language=_supported(parameters.get("language")),
+            store=store,
+            elder_id=parameters.get("elder_id"),
+        )
+        await run_elder_call(call, transport, PHONE_AUDIO, settings, outbound)
 
 
 def _transport(

@@ -1,100 +1,360 @@
-"""Runs one call from greeting to goodbye, and records it."""
+"""Runs conversations: with an elder, and with the places Purti phones for them."""
 
+import asyncio
 import logging
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from pipecat.frames.frames import (
+    FunctionCallResultProperties,
     InterruptionFrame,
+    LLMMessagesAppendFrame,
+    OutputDTMFFrame,
     OutputTransportMessageUrgentFrame,
     TTSSpeakFrame,
 )
 from pipecat.processors.frame_processor import FrameProcessor
+from pipecat.services.llm_service import FunctionCallParams
 from pipecat.transports.base_transport import BaseTransport
 from pipecat.workers.runner import WorkerRunner
 
 from purti_shared.config import Settings
-from purti_shared.db import ResilientStore
-from purti_shared.events import record_event
-from purti_shared.models import CallEvent, Language
+from purti_shared.documents import LANGUAGE_NAMES
+from purti_shared.llm import chat
+from purti_shared.models import EventType, Speaker
 
 from .agent import LiteLLMService
-from .language import GREETINGS
-from .pipeline import AudioFormat, build_pipeline
+from .language import GREETINGS, ONE_MOMENT, THANK_YOU_GOODBYE
+from .memory import load_context, save_takeaways, write_greeting
+from .outbound import OutboundCall, OutboundCalls
+from .pipeline import AudioFormat, CallPipeline, build_pipeline
+from .state import Call
+from .tools.documents import explain_document_tool
+from .tools.emergency import emergency_tool
+from .tools.memory import memory_tools
+from .tools.phone_call import phone_call_tool
+from .tools.registry import Result, Tool, Toolbox
+from .tools.web_search import web_search_tool
 
 logger = logging.getLogger(__name__)
 
+_PROMPTS = Path(__file__).parent / "prompts"
+SYSTEM_PROMPT = (_PROMPTS / "system_prompt.md").read_text("utf-8")
+OUTBOUND_PROMPT = (_PROMPTS / "outbound_prompt.md").read_text("utf-8")
 
-@dataclass
-class Call:
-    """What is known about a call, and what has been said so far."""
-
-    id: str
-    session_id: str
-    language: Language
-    transcript: list[dict[str, str]] = field(default_factory=list)
-    languages_used: list[str] = field(default_factory=list)
+_INDIA = ZoneInfo("Asia/Kolkata")
+_QUIET_SECONDS = 0.5
+_LONGEST_WAIT_FOR_QUIET = 30
+# People answering a business call reply faster than an elder who is thinking.
+_THIRD_PARTY_SILENCE_MS = 1000
 
 
-async def run_call(
+@dataclass(frozen=True)
+class Roles:
+    """How each side of the conversation is labelled in the transcript and live panel."""
+
+    other: Speaker
+    heard: EventType
+    said: EventType
+
+
+ELDER = Roles("elder", "user_transcript", "agent_transcript")
+THIRD_PARTY = Roles("third_party", "third_party_speech", "agent_to_third_party")
+
+Starter = Callable[[CallPipeline], Awaitable[None]]
+
+
+async def run_elder_call(
     call: Call,
     transport: BaseTransport,
     audio: AudioFormat,
     settings: Settings,
-    store: ResilientStore,
+    outbound: OutboundCalls,
     llm: FrameProcessor | None = None,
 ) -> None:
     """Hold the conversation until the caller leaves. The `calls` row must already exist."""
+    known = await load_context(call)
+    toolbox = elder_toolbox(call, settings, outbound)
+    greeting = asyncio.create_task(write_greeting(settings, known, call.language))
+
+    async def greet(parts: CallPipeline) -> None:
+        text = await greeting or GREETINGS[call.language]
+        await parts.worker.queue_frame(TTSSpeakFrame(text))
+
+    try:
+        await _converse(
+            call,
+            transport,
+            audio,
+            settings,
+            toolbox,
+            llm or LiteLLMService(settings, elder_prompt(known, toolbox), lambda: reminder(call)),
+            ELDER,
+            greet,
+        )
+    finally:
+        greeting.cancel()
+        outbound.end_all_for(call)
+    await save_takeaways(call, settings, known)
+
+
+def elder_toolbox(call: Call, settings: Settings, outbound: OutboundCalls) -> Toolbox:
+    tools = [
+        explain_document_tool(call, settings),
+        phone_call_tool(call, outbound),
+        *memory_tools(call),
+        emergency_tool(call),
+    ]
+    if settings.search_api_key:
+        tools.insert(0, web_search_tool(settings))
+    return Toolbox(call, tools)
+
+
+def elder_prompt(known: str, toolbox: Toolbox) -> str:
+    now = datetime.now(_INDIA)
+    tomorrow = now + timedelta(days=1)
+    today = f"It is {now:%A, %d %B %Y, %I:%M %p} in India. Tomorrow is {tomorrow:%A, %d %B}."
+    parts = [
+        SYSTEM_PROMPT,
+        f"# Right now\n{today}",
+    ]
+    if "web_search" not in toolbox:
+        parts.append("You cannot search the web at the moment. Offer to phone the place instead.")
+    parts.append(f"# What you know about them\n{known or 'Nothing yet. This is a new caller.'}")
+    return "\n\n".join(parts)
+
+
+def reminder(call: Call) -> str:
+    """What matters most for the next reply. Without it, the model often misses these."""
+    language = LANGUAGE_NAMES[call.language]
+    if call.language == "en-IN" and call.indian_language:
+        home = LANGUAGE_NAMES[call.indian_language]
+        reply = (
+            f"Reply in English, unless they were reading something aloud: then reply in {home}. "
+            f"To explain what they read, use explain_document with {call.indian_language}."
+        )
+    else:
+        reply = f"Reply in {language}."
+    return (
+        f"{reply} If they may be in danger, unwell, or being cheated, use flag_emergency before "
+        "you answer, once. Use a tool for facts. Keep it to three short sentences at most."
+    )
+
+
+async def run_outbound_call(
+    outbound: OutboundCall,
+    transport: BaseTransport,
+    audio: AudioFormat,
+    settings: Settings,
+    llm: FrameProcessor | None = None,
+) -> None:
+    """Talk to the place Purti has phoned, and report back what they said."""
+    parent, errand = outbound.parent, outbound.errand
+    call = Call(
+        id=outbound.id,
+        session_id=parent.session_id,
+        language=errand.language,
+        store=parent.store,
+        elder_id=parent.elder_id,
+    )
+    outbound.answered.set()
+    call.record("outbound_connected", "system", errand.who)
+    prompt = OUTBOUND_PROMPT.format(
+        who=errand.who, question=errand.question, language=LANGUAGE_NAMES[errand.language]
+    )
+    watcher: asyncio.Task | None = None
+
+    async def speak_first(parts: CallPipeline) -> None:
+        nonlocal watcher
+        watcher = asyncio.create_task(_hang_up_when_asked(outbound, parts))
+        opening = {"role": "user", "content": "[Update] They have answered. Start speaking."}
+        await parts.worker.queue_frame(LLMMessagesAppendFrame([opening], run_llm=True))
+
+    try:
+        await _converse(
+            call,
+            transport,
+            audio,
+            settings,
+            Toolbox(call, _outbound_tools(outbound, call, transport)),
+            llm or LiteLLMService(settings, prompt),
+            THIRD_PARTY,
+            speak_first,
+            silence_ms=_THIRD_PARTY_SILENCE_MS,
+        )
+    finally:
+        if watcher:
+            watcher.cancel()
+        if not outbound.outcome.done():
+            outbound.finish(await _outcome_from_transcript(call, outbound, settings))
+
+
+async def _hang_up_when_asked(outbound: OutboundCall, parts: CallPipeline) -> None:
+    await outbound.hang_up.wait()
+    await parts.worker.cancel()
+
+
+def _outbound_tools(outbound: OutboundCall, call: Call, transport: BaseTransport) -> list[Tool]:
+    async def finish_call(outcome: str) -> Result:
+        outbound.finish(outcome)
+        return {"done": True}
+
+    async def press_keys(keys: str) -> Result:
+        if not all(key in "0123456789*#" for key in keys):
+            return {"error": "Use only digits, * and #."}
+        call.record("ivr_prompt", "agent", keys, payload={"pressed": keys})
+        await transport.output().queue_frame(OutputDTMFFrame.from_string(keys))
+        return {"pressed": keys, "advice": "Say nothing. Wait for the menu to continue."}
+
+    return [
+        Tool(
+            name="finish_call",
+            description="End this phone call once you have the answer, or they cannot help.",
+            run=finish_call,
+            parameters={
+                "outcome": {
+                    "type": "string",
+                    "description": "What they said, in English, with every time, date, price, "
+                    "condition and anything the elder should bring. If you got no answer, say why.",
+                }
+            },
+            ends_call=True,
+        ),
+        Tool(
+            name="press_keys",
+            description="Press phone keys to choose an option in a recorded menu.",
+            run=press_keys,
+            parameters={"keys": {"type": "string", "description": "For example 1 or 204#"}},
+        ),
+    ]
+
+
+async def _outcome_from_transcript(call: Call, outbound: OutboundCall, settings: Settings) -> str:
+    """They hung up before Purti could finish, but may already have answered."""
+    if not any(line["role"] == "third_party" for line in call.transcript):
+        return "Someone picked up, but the call ended before they said anything."
+    conversation = "\n".join(f"{line['role']}: {line['text']}" for line in call.transcript)
+    prompt = (
+        f"This phone call ended early. The question was: {outbound.errand.question}\n"
+        "In one or two English sentences, say what the third party answered. Use only what they "
+        "said. If they did not answer the question, say so."
+    )
+    messages = [{"role": "system", "content": prompt}, {"role": "user", "content": conversation}]
+    fast = settings.model_copy(update={"litellm_model": settings.litellm_structured_model})
+    try:
+        return await chat(fast, messages) or "The call ended before they answered."
+    except Exception as error:
+        logger.warning("Could not read an outbound call: %s", type(error).__name__)
+        return "The call ended early, so there is no clear answer."
+
+
+async def _converse(
+    call: Call,
+    transport: BaseTransport,
+    audio: AudioFormat,
+    settings: Settings,
+    toolbox: Toolbox,
+    llm: FrameProcessor,
+    roles: Roles,
+    start: Starter,
+    silence_ms: int | None = None,
+) -> None:
     parts = build_pipeline(
         settings,
         transport,
-        llm or LiteLLMService(settings),
+        llm,
         audio=audio,
         language=call.language,
+        tools=toolbox.schema,
+        silence_ms=silence_ms,
     )
     worker = parts.worker
+    said_one_moment = False
+    # From when the other person starts speaking until Purti has started to reply.
+    their_turn = False
 
-    async def record(event_type: str, speaker: str, text: str | None) -> None:
+    async def record(event_type: EventType, speaker: Speaker, text: str | None, language) -> None:
         if not text or not text.strip():
             return
-        language = parts.language.language
-        call.transcript.append(
-            {
-                "role": speaker,
-                "text": text,
-                "lang": language,
-                "t": datetime.now(UTC).isoformat(),
-            }
-        )
+        at = datetime.now(UTC).isoformat()
+        call.transcript.append({"role": speaker, "text": text, "lang": language, "t": at})
         if language not in call.languages_used:
             call.languages_used.append(language)
         message = {"type": "transcript", "speaker": speaker, "text": text, "language": language}
         await worker.queue_frame(OutputTransportMessageUrgentFrame(message=message))
-        await record_event(
-            store,
-            CallEvent(
-                session_id=call.session_id,
-                call_id=call.id,
-                event_type=event_type,
-                speaker=speaker,
-                text=text,
-                language=language,
-            ),
+        call.record(event_type, speaker, text, language)
+
+    async def run_tool(params: FunctionCallParams) -> None:
+        name = params.function_name
+        # Shielded, so an interruption cannot stop something halfway, such as deleting data.
+        result = await asyncio.shield(toolbox.execute(name, dict(params.arguments)))
+        ending = "error" not in result and toolbox[name].ends_call
+        await params.result_callback(
+            result, properties=FunctionCallResultProperties(run_llm=False) if ending else None
         )
+        if ending:
+            await worker.queue_frame(TTSSpeakFrame(THANK_YOU_GOODBYE[parts.voice.language]))
+            await worker.stop_when_done()
+
+    async def notify(news: str) -> None:
+        """Pass on news as soon as nobody is speaking."""
+        quiet_since = None
+        loop = asyncio.get_running_loop()
+        give_up = loop.time() + _LONGEST_WAIT_FOR_QUIET
+        while loop.time() < give_up:
+            if their_turn or parts.speaking.agent_is_speaking or toolbox.running:
+                quiet_since = None
+            else:
+                quiet_since = quiet_since or loop.time()
+                if loop.time() - quiet_since >= _QUIET_SECONDS:
+                    break
+            await asyncio.sleep(0.1)
+        message = {"role": "user", "content": f"[Update] {news}"}
+        await worker.queue_frame(LLMMessagesAppendFrame([message], run_llm=True))
+
+    call.notify = notify
+    if isinstance(llm, LiteLLMService):
+        for name in toolbox.names:
+            llm.register_function(name, run_tool)
+
+        @llm.event_handler("on_function_calls_started")
+        async def on_tools_started(_service, calls) -> None:
+            nonlocal said_one_moment
+            slow = any(c.function_name in toolbox and toolbox[c.function_name].slow for c in calls)
+            if slow and not said_one_moment and not parts.voice.reply_has_words:
+                said_one_moment = True
+                # Someone reading out an English letter still speaks Kannada or Hindi to Purti.
+                language = calls[0].arguments.get("explain_in")
+                language = language if language in ONE_MOMENT else call.language
+                await llm.push_frame(TTSSpeakFrame(ONE_MOMENT[language], append_to_context=False))
 
     @parts.aggregators.user().event_handler("on_user_turn_started")
     async def on_user_started(_aggregator, _strategy) -> None:
+        nonlocal their_turn
+        their_turn = True
         # Pipecat interrupts the pipeline too, but that waits up to a second for the speech
         # service to reconnect. Going straight to the output makes Purti stop at once.
         await transport.output().queue_frame(InterruptionFrame())
 
     @parts.aggregators.user().event_handler("on_user_turn_stopped")
     async def on_user_turn(_aggregator, _strategy, message) -> None:
-        await record("user_transcript", "elder", message.content)
+        nonlocal said_one_moment
+        said_one_moment = False
+        toolbox.new_turn()
+        call.heard(parts.language.language)
+        await record(roles.heard, roles.other, message.content, call.language)
+
+    @parts.aggregators.assistant().event_handler("on_assistant_turn_started")
+    async def on_agent_started(_aggregator) -> None:
+        nonlocal their_turn
+        their_turn = False
 
     @parts.aggregators.assistant().event_handler("on_assistant_turn_stopped")
     async def on_agent_turn(_aggregator, message) -> None:
-        await record("agent_transcript", "agent", message.content)
+        await record(roles.said, "agent", message.content, parts.voice.language)
 
     @parts.latency.event_handler("on_latency_measured")
     async def on_latency(_observer, seconds: float) -> None:
@@ -102,7 +362,7 @@ async def run_call(
 
     @transport.event_handler("on_client_connected")
     async def on_connected(_transport, _client) -> None:
-        await worker.queue_frame(TTSSpeakFrame(GREETINGS[call.language]))
+        await start(parts)
 
     @transport.event_handler("on_client_disconnected")
     async def on_disconnected(_transport, _client) -> None:
@@ -114,30 +374,23 @@ async def run_call(
         await worker.cancel()
 
     status = "failed"
-    await _record_lifecycle(store, call, "call_started")
+    call.record("call_started", "system")
     try:
         runner = WorkerRunner(handle_sigint=False)
         await runner.add_workers(worker)
         await runner.run()
         status = "completed"
     finally:
-        await store.update(
+        call.notify = None
+        call.record("call_ended", "system")
+        await call.finish_saving()
+        await call.store.update(
             "calls",
             {"id": call.id},
             {
                 "status": status,
                 "ended_at": datetime.now(UTC).isoformat(),
-                "transcript": call.transcript,
+                "transcript": [] if call.forget else call.transcript,
                 "languages_used": call.languages_used,
             },
         )
-        await _record_lifecycle(store, call, "call_ended")
-
-
-async def _record_lifecycle(store: ResilientStore, call: Call, event_type: str) -> None:
-    await record_event(
-        store,
-        CallEvent(
-            session_id=call.session_id, call_id=call.id, event_type=event_type, speaker="system"
-        ),
-    )

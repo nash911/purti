@@ -3,7 +3,14 @@ from uuid import uuid4
 import pytest
 from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
-from pipecat.frames.frames import InterruptionFrame, TranscriptionFrame, TTSUpdateSettingsFrame
+from pipecat.frames.frames import (
+    InterruptionFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    LLMTextFrame,
+    TranscriptionFrame,
+    TTSUpdateSettingsFrame,
+)
 from pipecat.processors.filters.identity_filter import IdentityFilter
 from pipecat.tests.utils import run_test
 from pipecat.transports.base_transport import BaseTransport
@@ -11,7 +18,7 @@ from pipecat.transports.base_transport import BaseTransport
 from purti_shared.config import Settings
 from purti_shared.db import ResilientStore
 from worker.browser_audio import BrowserSerializer
-from worker.language import LanguageFollower
+from worker.language import LanguageFollower, VoiceFollower
 from worker.main import create_app
 from worker.pipeline import BROWSER_AUDIO, PHONE_AUDIO, build_pipeline, build_stt, build_tts
 
@@ -58,19 +65,37 @@ def spoken(text, language):
     return TranscriptionFrame(text=text, user_id="", timestamp="", language=language)
 
 
-async def test_voice_switches_with_the_language_but_not_on_single_words(settings):
-    follower = LanguageFollower(settings, "kn-IN")
+async def test_language_follows_the_speaker_but_not_single_words():
+    follower = LanguageFollower("kn-IN")
+    heard = [spoken("OK", "en-IN"), spoken("mala madat pahije", "mr-IN")]
+    await run_test(follower, frames_to_send=heard)
+    assert follower.language == "kn-IN"
+    await run_test(follower, frames_to_send=[spoken("मुझे मदद चाहिए", "hi-IN")])
+    assert follower.language == "hi-IN"
+
+
+def reply(*words):
+    return [
+        LLMFullResponseStartFrame(),
+        *(LLMTextFrame(word) for word in words),
+        LLMFullResponseEndFrame(),
+    ]
+
+
+async def test_voice_matches_the_language_of_the_reply(settings):
+    voice = VoiceFollower(settings, "kn-IN")
     down, _ = await run_test(
-        follower,
+        voice,
         frames_to_send=[
-            spoken("OK", "en-IN"),
-            spoken("मुझे मदद चाहिए", "hi-IN"),
-            spoken("mala madat pahije", "mr-IN"),
+            *reply("OPD ", "ಸಮಯ ಒಂಬತ್ತು."),  # An English word does not make it English.
+            *reply("यह ", "OPD का समय है।"),
+            *reply("Yes."),
         ],
     )
-    [update] = [frame for frame in down if isinstance(frame, TTSUpdateSettingsFrame)]
-    assert (update.delta.language, update.delta.voice) == ("hi-IN", "hindi-voice")
-    assert follower.language == "hi-IN"
+    changes = [f.delta.language for f in down if isinstance(f, TTSUpdateSettingsFrame)]
+    assert changes == ["hi-IN", "en-IN"]
+    first_hindi = next(i for i, f in enumerate(down) if getattr(f, "text", "") == "यह ")
+    assert isinstance(down[first_hindi - 1], TTSUpdateSettingsFrame)
 
 
 async def test_whole_pipeline_assembles(settings):

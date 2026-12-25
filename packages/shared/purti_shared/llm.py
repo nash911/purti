@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import litellm
+from pydantic import BaseModel, ValidationError
 
 from .config import Settings
 
@@ -20,6 +21,31 @@ async def chat(settings: Settings, messages: list[dict[str, Any]], **options: An
     """Return the whole reply. `options` are passed to LiteLLM, e.g. `response_format`."""
     response = await _complete(settings, messages, stream=False, **options)
     return response.choices[0].message.content or ""
+
+
+async def chat_json[T: BaseModel](
+    settings: Settings, messages: list[dict[str, Any]], model: type[T]
+) -> T:
+    """Return a reply in the shape of a Pydantic model."""
+    schema = model.model_json_schema()
+    schema["additionalProperties"] = False
+    response_format = {
+        "type": "json_schema",
+        "json_schema": {"name": model.__name__, "schema": schema, "strict": True},
+    }
+    settings = settings.model_copy(
+        update={
+            "litellm_model": settings.litellm_structured_model,
+            "litellm_fallback_model": settings.litellm_model,
+        }
+    )
+    try:
+        reply = await chat(settings, messages, response_format=response_format)
+        return model.model_validate_json(reply)
+    except ValidationError:
+        logger.warning("Reply did not match %s, asking again", model.__name__)
+    reply = await chat(settings, messages, response_format=response_format)
+    return model.model_validate_json(reply)
 
 
 async def stream_chat(

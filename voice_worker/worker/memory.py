@@ -1,0 +1,154 @@
+"""What Purti knows before a call starts, and what it keeps afterwards."""
+
+import asyncio
+import logging
+from typing import Literal
+from uuid import NAMESPACE_URL, uuid5
+
+from pydantic import BaseModel
+
+from purti_shared.config import Settings
+from purti_shared.db import ResilientStore, Row
+from purti_shared.documents import LANGUAGE_NAMES
+from purti_shared.llm import chat, chat_json
+from purti_shared.models import Language
+
+from .state import Call
+
+logger = logging.getLogger(__name__)
+
+GREETING_SECONDS = 2.5
+
+
+async def visitor_elder(store: ResilientStore, settings: Settings, session_id: str) -> str:
+    """Give each browser its own copy of the demo elder, so visitors never share memories."""
+    demo = {"elder_id": settings.demo_elder_id}
+    elder_id = _copy_id(session_id, settings.demo_elder_id)
+    if (await store.fetch("elders", {"id": elder_id}, limit=1)).rows:
+        return elder_id
+    profile, notes, family = await asyncio.gather(
+        store.fetch("elders", {"id": settings.demo_elder_id}, limit=1),
+        store.fetch("memory_notes", demo),
+        store.fetch("family_contacts", demo),
+    )
+    template = profile.rows[0] if profile.rows else {"full_name": "", "preferred_language": "kn-IN"}
+    await store.insert("elders", _without_dates(template) | {"id": elder_id, "phone_e164": None})
+    for table, rows in (("memory_notes", notes.rows), ("family_contacts", family.rows)):
+        for row in rows:
+            copied = {"id": _copy_id(session_id, row["id"]), "elder_id": elder_id}
+            await store.insert(table, _without_dates(row) | copied)
+    return elder_id
+
+
+async def load_context(call: Call) -> str:
+    """Describe the elder for the system prompt. Empty if nothing is known."""
+    if call.elder_id is None:
+        return ""
+    store, elder = call.store, {"elder_id": call.elder_id}
+    profile, notes, family, calls = await asyncio.gather(
+        store.fetch("elders", {"id": call.elder_id}, limit=1),
+        store.fetch("memory_notes", elder, order_by="created_at", desc=True, limit=10),
+        store.fetch("family_contacts", elder),
+        store.fetch("calls", elder, order_by="started_at", desc=True, limit=8),
+    )
+    person = profile.rows[0] if profile.rows else {}
+    lines = []
+    if person.get("full_name"):
+        lines.append(f"Name: {person['full_name']}")
+    if person.get("city"):
+        lines.append(f"Lives in: {person['city']}")
+    if medicines := person.get("medications"):
+        listed = ", ".join(f"{m['name']} ({m.get('schedule') or 'as needed'})" for m in medicines)
+        lines.append(f"Medicines: {listed}")
+    lines += [f"Family: {member['name']} ({member['relation']})" for member in family.rows]
+    lines += [f"Remembered: {note['content']}" for note in notes.rows]
+    summaries = [row for row in calls.rows if row.get("summary")][:3]
+    lines += [f"Call on {str(row['started_at'])[:10]}: {row['summary']}" for row in summaries]
+    if lines:
+        call.record("memory_loaded", "system", payload={"items": len(lines)})
+    return "\n".join(lines)
+
+
+async def write_greeting(settings: Settings, known: str, language: Language) -> str | None:
+    """Greet someone Purti knows by name. None means use the standard greeting."""
+    if not known:
+        return None
+    prompt = (
+        "You are Purti, a warm voice companion for Indian seniors, starting a phone call with "
+        f"the person described below. Greet them in {LANGUAGE_NAMES[language]}, in its own script, "
+        "respectfully and by name if you know it. If they were waiting for something or asked "
+        "about something last time, mention it in three or four words. End by asking how you can "
+        "help. At most 15 words in all. Do not offer anything specific. Never mention health or "
+        "medicines: someone else may be listening."
+    )
+    messages = [{"role": "system", "content": prompt}, {"role": "user", "content": known}]
+    fast = settings.model_copy(update={"litellm_model": settings.litellm_structured_model})
+    try:
+        async with asyncio.timeout(GREETING_SECONDS):
+            greeting = (await chat(fast, messages)).strip()
+    except Exception as error:
+        logger.warning("Using the standard greeting: %s", type(error).__name__)
+        return None
+    return greeting if 0 < len(greeting) < 250 else None
+
+
+class _Note(BaseModel):
+    kind: Literal["fact", "preference", "question_answer", "task", "relationship", "health"]
+    content: str
+
+
+class _Takeaways(BaseModel):
+    summary: str
+    tasks_completed: list[str]
+    new_notes: list[_Note]
+
+
+_TAKEAWAYS_PROMPT = """This is the transcript of a phone call between Purti, a voice assistant, \
+and an elderly person. Write notes in English that will help Purti in the next call.
+
+- summary: one or two sentences on what the elder wanted and how it ended. Leave out anything \
+about health, medicines or doctors.
+- tasks_completed: things that were really finished during the call. Often empty.
+- new_notes: lasting facts the elder said about themselves, or things they are waiting for. Use \
+kind health for anything about health. Leave out what is already known. Often empty.
+
+Use only what was said. Never write down ID numbers, passwords or bank details.
+
+Already known:
+{known}"""
+
+
+async def save_takeaways(call: Call, settings: Settings, known: str) -> None:
+    """After a call, keep a summary and anything worth knowing next time."""
+    spoke = any(line["role"] == "elder" for line in call.transcript)
+    if call.elder_id is None or call.forget or not spoke:
+        return
+    conversation = "\n".join(f"{line['role']}: {line['text']}" for line in call.transcript)
+    messages = [
+        {"role": "system", "content": _TAKEAWAYS_PROMPT.format(known=known or "nothing")},
+        {"role": "user", "content": conversation},
+    ]
+    try:
+        takeaways = await chat_json(settings, messages, _Takeaways)
+    except Exception as error:
+        logger.warning("Could not summarise a call: %s", type(error).__name__)
+        return
+    await call.store.update(
+        "calls",
+        {"id": call.id},
+        {"summary": takeaways.summary, "tasks_completed": takeaways.tasks_completed},
+    )
+    for note in takeaways.new_notes[:5]:
+        # Health details are only ever saved by the `remember` tool, after the elder agrees.
+        if note.kind != "health":
+            row = note.model_dump() | {"elder_id": call.elder_id, "source_call_id": call.id}
+            await call.store.insert("memory_notes", row)
+
+
+def _copy_id(session_id: str, original_id: str) -> str:
+    return str(uuid5(NAMESPACE_URL, f"purti:{session_id}:{original_id}"))
+
+
+def _without_dates(row: Row) -> Row:
+    # Dropped dates are set again by the database, so notes keep their usual order.
+    return {key: value for key, value in row.items() if not key.endswith("_at")}

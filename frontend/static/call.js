@@ -7,6 +7,16 @@ const transcript = document.getElementById("transcript");
 
 let call = null;
 
+// Kept in this browser, so Purti remembers a returning visitor and nobody else can see it.
+function sessionId() {
+  let id = localStorage.getItem("purti-session");
+  if (!id) {
+    id = crypto.randomUUID();
+    localStorage.setItem("purti-session", id);
+  }
+  return id;
+}
+
 class Call {
   async start(language) {
     // Ask for the microphone first, so a refusal never opens a connection.
@@ -18,7 +28,7 @@ class Call {
     await this.audio.audioWorklet.addModule("/audio-worklet.js");
 
     const base = (window.PURTI_CONFIG?.PUBLIC_VOICE_WS_URL || "ws://localhost:8001").replace(/\/$/, "");
-    this.socket = new WebSocket(`${base}/ws/voice/${crypto.randomUUID()}?language=${language}`);
+    this.socket = new WebSocket(`${base}/ws/voice/${sessionId()}?language=${language}`);
     this.socket.binaryType = "arraybuffer";
     this.socket.onmessage = ({ data }) =>
       typeof data === "string" ? this.handleMessage(JSON.parse(data)) : this.play(data);
