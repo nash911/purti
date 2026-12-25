@@ -1,20 +1,26 @@
 """Webhooks that Twilio calls for phone calls."""
 
 import logging
+import re
 from datetime import UTC, datetime
 from typing import Annotated
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from twilio.request_validator import RequestValidator
-from twilio.twiml.voice_response import Connect, VoiceResponse
 
-from purti_shared.stream_tokens import create_stream_token
+from purti_shared.db import ResilientStore, Row
 
 from ..deps import AppSettings, Store
+from ..services.telephony import stream_twiml
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/telephony")
+
+_PHONE_NUMBER = re.compile(r"\+[1-9]\d{7,14}")
+# What Twilio sends when the caller hides their number. Many people share these, so they must
+# never be linked to one person's memories.
+_WITHHELD_NUMBERS = {"+266696687", "+86282452253", "+7378742833", "+2562533", "+8656696"}
 
 # Twilio's final call statuses, as stored in calls.status.
 _FINAL_STATUSES = {
@@ -49,8 +55,7 @@ async def inbound_call(form: TwilioForm, settings: AppSettings, store: Store) ->
     """Connect an incoming call to the voice worker."""
     call_id = str(uuid4())
     caller = form.get("From", "")
-    known = await store.fetch("elders", {"phone_e164": caller}, limit=1) if caller else None
-    elder = known.rows[0] if known and known.rows else None
+    elder = await _elder_with_number(store, caller)
     await store.insert(
         "calls",
         {
@@ -64,17 +69,23 @@ async def inbound_call(form: TwilioForm, settings: AppSettings, store: Store) ->
             "started_at": datetime.now(UTC).isoformat(),
         },
     )
-    connect = Connect()
-    stream = connect.stream(
-        url=f"{settings.public_voice_ws_url.rstrip('/')}/ws/telephony/{call_id}"
+    details = {"elder_id": elder["id"], "language": elder["preferred_language"]} if elder else {}
+    twiml = stream_twiml(settings, call_id, kind="elder", **details)
+    return Response(twiml, media_type="application/xml")
+
+
+async def _elder_with_number(store: ResilientStore, number: str) -> Row | None:
+    """Find the caller's profile, or start one so Purti can remember them next time."""
+    if number in _WITHHELD_NUMBERS or not _PHONE_NUMBER.fullmatch(number):
+        return None
+    known = await store.fetch("elders", {"phone_e164": number}, limit=1)
+    if known.rows:
+        return known.rows[0]
+    if known.source == "memory":
+        return None  # The database is down, so this could be someone we already know.
+    return await store.insert(
+        "elders", {"phone_e164": number, "full_name": "", "preferred_language": "kn-IN"}
     )
-    # Twilio does not allow a query string here, so details travel as stream parameters.
-    stream.parameter(name="token", value=create_stream_token(settings, call_id))
-    if elder:
-        stream.parameter(name="language", value=elder["preferred_language"])
-    response = VoiceResponse()
-    response.append(connect)
-    return Response(str(response), media_type="application/xml")
 
 
 @router.post("/status", status_code=204)
