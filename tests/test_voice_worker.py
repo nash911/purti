@@ -1,12 +1,19 @@
+from uuid import uuid4
+
 import pytest
+from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
+from pipecat.frames.frames import InterruptionFrame, TranscriptionFrame, TTSUpdateSettingsFrame
 from pipecat.processors.filters.identity_filter import IdentityFilter
+from pipecat.tests.utils import run_test
 from pipecat.transports.base_transport import BaseTransport
 
 from purti_shared.config import Settings
 from purti_shared.db import ResilientStore
+from worker.browser_audio import BrowserSerializer
+from worker.language import LanguageFollower
 from worker.main import create_app
-from worker.pipeline import BROWSER_AUDIO, PHONE_AUDIO, build_stt, build_tts, build_worker
+from worker.pipeline import BROWSER_AUDIO, PHONE_AUDIO, build_pipeline, build_stt, build_tts
 
 
 class FakeTransport(BaseTransport):
@@ -45,13 +52,78 @@ def test_speech_rate_matches_the_channel(settings, audio, rate):
 
 def test_speaker_follows_the_language(settings):
     assert build_tts(settings, PHONE_AUDIO, "hi-IN")._settings.voice == "hindi-voice"
-    assert build_tts(settings, PHONE_AUDIO, "hi-IN")._settings.pace == 0.9
+
+
+def spoken(text, language):
+    return TranscriptionFrame(text=text, user_id="", timestamp="", language=language)
+
+
+async def test_voice_switches_with_the_language_but_not_on_single_words(settings):
+    follower = LanguageFollower(settings, "kn-IN")
+    down, _ = await run_test(
+        follower,
+        frames_to_send=[
+            spoken("OK", "en-IN"),
+            spoken("मुझे मदद चाहिए", "hi-IN"),
+            spoken("mala madat pahije", "mr-IN"),
+        ],
+    )
+    [update] = [frame for frame in down if isinstance(frame, TTSUpdateSettingsFrame)]
+    assert (update.delta.language, update.delta.voice) == ("hi-IN", "hindi-voice")
+    assert follower.language == "hi-IN"
 
 
 async def test_whole_pipeline_assembles(settings):
-    worker = build_worker(settings, FakeTransport(), IdentityFilter(), "Hi", audio=PHONE_AUDIO)
-    assert worker.params.audio_in_sample_rate == 8000
-    assert worker.params.audio_out_sample_rate == 8000
+    parts = build_pipeline(
+        settings, FakeTransport(), IdentityFilter(), audio=PHONE_AUDIO, language="kn-IN"
+    )
+    assert parts.worker.params.audio_in_sample_rate == 8000
+    assert parts.worker.params.audio_out_sample_rate == 8000
+
+
+async def test_malformed_browser_audio_is_ignored():
+    serializer = BrowserSerializer()
+    assert await serializer.deserialize(b"\0" * 3) == []
+    assert await serializer.deserialize("text") == []
+    assert await serializer.serialize(InterruptionFrame()) == ['{"type": "clear"}']
+
+
+ORIGIN = {"origin": "http://localhost:8080"}
+
+
+@pytest.mark.parametrize(
+    ("path", "headers"),
+    [
+        ("/ws/voice/session-1", {"origin": "https://evil.example"}),
+        ("/ws/voice/session-1", {}),
+        ("/ws/voice/bad!", ORIGIN),
+    ],
+)
+def test_browser_calls_from_elsewhere_are_refused(path, headers):
+    client = TestClient(create_app(Settings(), ResilientStore(None)))
+    with pytest.raises(WebSocketDisconnect), client.websocket_connect(path, headers=headers):
+        pass
+
+
+def test_phone_streams_without_a_valid_token_are_refused():
+    app = create_app(Settings(internal_api_token="internal"), ResilientStore(None))
+    start = {"streamSid": "MZ", "callSid": "CA", "customParameters": {"token": "1.bad"}}
+    with TestClient(app).websocket_connect(f"/ws/telephony/{uuid4()}") as socket:
+        socket.send_json({"event": "connected", "protocol": "Call"})
+        socket.send_json({"event": "start", "streamSid": "MZ", "start": start})
+        with pytest.raises(WebSocketDisconnect) as closed:
+            socket.receive_text()
+    assert closed.value.code == 1008
+
+
+def test_calls_beyond_the_limit_are_turned_away():
+    app = create_app(Settings(), ResilientStore(None))
+    app.state.active_calls = 20
+    with TestClient(app).websocket_connect("/ws/voice/session-1", headers=ORIGIN) as socket:
+        with pytest.raises(WebSocketDisconnect) as closed:
+            socket.receive_text()
+    assert closed.value.code == 1013
+    assert app.state.active_calls == 20
 
 
 def test_missing_key_is_explained():

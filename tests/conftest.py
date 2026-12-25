@@ -4,5 +4,6 @@ import os
 from purti_shared.config import Settings
 
 Settings.model_config["env_file"] = None
-for name in ("SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_KEY", "SARVAM_API_KEY"):
-    os.environ.pop(name, None)
+for field in Settings.model_fields:
+    os.environ.pop(field.upper(), None)
+os.environ.pop("SUPABASE_KEY", None)
