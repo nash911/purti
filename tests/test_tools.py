@@ -144,6 +144,28 @@ async def test_forgetting_deletes_everything(call, settings, outbound):
     await save_takeaways(call, settings, "")  # Would fail loudly if it called the model.
 
 
+async def test_health_is_not_kept_after_a_call(call, settings, monkeypatch):
+    async def takeaways(_settings, _messages, model):
+        return model(
+            topics=[
+                {"what": "Has demo pain.", "reveals_health": True, "finished": True},
+                {"what": "Asked about a letter.", "reveals_health": False, "finished": False},
+            ],
+            new_notes=[
+                {"kind": "health", "content": "demo pain"},
+                {"kind": "fact", "content": "Likes music"},
+            ],
+        )
+
+    monkeypatch.setattr("worker.memory.chat_json", takeaways)
+    say(call, "elder", "Hello")
+    await save_takeaways(call, settings, "")
+    assert [note["content"] for note in await rows(call, "memory_notes")] == ["Likes music"]
+    [saved] = await rows(call, "calls")
+    assert saved["summary"] == "Asked about a letter."
+    assert "pain" not in str(saved)
+
+
 async def test_bad_arguments_and_failures_never_raise(call, settings, outbound, monkeypatch):
     async def broken(*_):
         raise ConnectionError

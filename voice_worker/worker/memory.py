@@ -97,18 +97,27 @@ class _Note(BaseModel):
     content: str
 
 
+class _Topic(BaseModel):
+    what: str
+    reveals_health: bool
+    finished: bool
+
+
 class _Takeaways(BaseModel):
-    summary: str
-    tasks_completed: list[str]
+    topics: list[_Topic]
     new_notes: list[_Note]
 
 
+# Asked to leave health out of a summary, the model still mentioned it in half of our tests. It is
+# much better at labelling each topic, so the code below does the leaving out.
 _TAKEAWAYS_PROMPT = """This is the transcript of a phone call between Purti, a voice assistant, \
 and an elderly person. Write notes in English that will help Purti in the next call.
 
-- summary: one or two sentences on what the elder wanted and how it ended. Leave out anything \
-about health, medicines or doctors.
-- tasks_completed: things that were really finished during the call. Often empty.
+- topics: each separate thing the elder brought up, with how it ended, in one short sentence \
+each. Never combine two things in one topic.
+  - reveals_health: true if the sentence says anything about how the elder feels, or about a \
+symptom, illness, medicine, treatment or emergency. Only asking when a hospital is open does not.
+  - finished: true only if it was really completed during the call.
 - new_notes: lasting facts the elder said about themselves, or things they are waiting for. Use \
 kind health for anything about health. Leave out what is already known. Often empty.
 
@@ -133,10 +142,14 @@ async def save_takeaways(call: Call, settings: Settings, known: str) -> None:
     except Exception as error:
         logger.warning("Could not summarise a call: %s", type(error).__name__)
         return
+    topics = [topic for topic in takeaways.topics if not topic.reveals_health]
     await call.store.update(
         "calls",
         {"id": call.id},
-        {"summary": takeaways.summary, "tasks_completed": takeaways.tasks_completed},
+        {
+            "summary": " ".join(topic.what for topic in topics) or None,
+            "tasks_completed": [topic.what for topic in topics if topic.finished],
+        },
     )
     for note in takeaways.new_notes[:5]:
         # Health details are only ever saved by the `remember` tool, after the elder agrees.
