@@ -31,6 +31,7 @@ class Tool:
     optional: tuple[str, ...] = ()
     slow: bool = False  # Purti says "one moment" first.
     private: bool = False  # Leaves the details out of the log and the live panel.
+    logged: bool = True  # Not needed for what the transcript already shows.
     ends_call: bool = False
     # Spoken when the tool succeeds, instead of letting the agent reply.
     then_say: dict[Language, str] | None = None
@@ -83,7 +84,8 @@ class Toolbox:
 
         call = self._call
         shown = {"private": True} if tool.private else arguments
-        call.record("tool_call", "agent", tool.name, payload=shown)
+        if tool.logged:
+            call.record("tool_call", "agent", tool.name, payload=shown)
         started = time.monotonic()
         self.running += 1
         try:
@@ -95,6 +97,8 @@ class Toolbox:
             result = {"error": "This did not work just now. Try another way to help."}
         finally:
             self.running -= 1
+        if not tool.logged:
+            return result
         ok = "error" not in result
         shown_result = {"ok": ok} if tool.private else result
         call.record("tool_result", "system", tool.name, payload=shown_result)

@@ -74,6 +74,23 @@ async def test_language_follows_the_speaker_but_not_single_words():
     assert follower.language == "hi-IN"
 
 
+async def test_one_misheard_phrase_does_not_change_the_language():
+    follower = LanguageFollower("kn-IN")
+    kannada, short = spoken("ನನಗೆ ಸಹಾಯ ಬೇಕು", "kn-IN"), "next to the shop"
+    await run_test(follower, frames_to_send=[kannada, spoken(short, "en-IN")])
+    assert follower.language == "kn-IN"
+    await run_test(follower, frames_to_send=[spoken(short, "en-IN")])  # Twice in a row.
+    assert follower.language == "en-IN"
+    await run_test(follower, frames_to_send=[spoken("ಕನ್ನಡ ಮಾತಾಡಿ", "kn-IN")])  # They ask for it.
+    assert follower.language == "kn-IN"
+    follower.locked = lambda: True
+    down, _ = await run_test(
+        follower, frames_to_send=[spoken("someone else is talking in this room", "en-IN")]
+    )
+    assert follower.language == "kn-IN"
+    assert not any(isinstance(frame, TranscriptionFrame) for frame in down)
+
+
 def reply(*words):
     return [
         LLMFullResponseStartFrame(),
@@ -90,12 +107,22 @@ async def test_voice_matches_the_language_of_the_reply(settings):
             *reply("OPD ", "ಸಮಯ ಒಂಬತ್ತು."),  # An English word does not make it English.
             *reply("यह ", "OPD का समय है।"),
             *reply("Yes."),
+            *reply("ಸರಿ."),
+            *reply("Local Tours company ", "ಅವರು ಬರುತ್ತಾರೆ."),
         ],
     )
     changes = [f.delta.language for f in down if isinstance(f, TTSUpdateSettingsFrame)]
-    assert changes == ["hi-IN", "en-IN"]
+    assert changes == ["hi-IN", "en-IN", "kn-IN"]
     first_hindi = next(i for i, f in enumerate(down) if getattr(f, "text", "") == "यह ")
     assert isinstance(down[first_hindi - 1], TTSUpdateSettingsFrame)
+
+
+async def test_labels_are_never_spoken(settings):
+    down, _ = await run_test(
+        VoiceFollower(settings, "en-IN"), frames_to_send=reply("[Upd", "ate] They", " are open.")
+    )
+    spoken_text = "".join(f.text for f in down if isinstance(f, LLMTextFrame))
+    assert spoken_text == "They are open."
 
 
 async def test_whole_pipeline_assembles(settings):

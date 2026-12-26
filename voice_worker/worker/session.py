@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -27,11 +28,12 @@ from purti_shared.llm import chat
 from purti_shared.models import EventType, Language, Speaker
 
 from .agent import LiteLLMService
-from .language import GREETINGS, ONE_MOMENT, PLEASE_HOLD, THANK_YOU_GOODBYE, TIME_IS_UP
+from .language import GREETINGS, ONE_MOMENT, PLEASE_HOLD, TIME_IS_UP
 from .memory import load_context, save_takeaways, write_greeting
 from .outbound import Errand, OutboundCall, OutboundCalls
 from .pipeline import AudioFormat, CallPipeline, build_pipeline
 from .state import Call
+from .tasks import update_tasks
 from .tools.documents import explain_document_tool
 from .tools.emergency import emergency_tool
 from .tools.memory import memory_tools
@@ -51,7 +53,10 @@ _LONGEST_WAIT_FOR_QUIET = 30
 # People answering a business call reply faster than an elder who is thinking.
 _THIRD_PARTY_SILENCE_MS = 1000
 # After this many answers, an errand should be wrapping up.
-_ENOUGH_ANSWERS = 8
+_MANY_ANSWERS = 8
+_ENOUGH_ANSWERS = 20
+# Purti has already asked the person to hold, in its own words.
+_WORDS_THAT_REPLACE_A_PHRASE = 6
 # Purti says that time is running out, then says goodbye, before the line is cut.
 _WRAP_UP_SECONDS = 90
 _GOODBYE_SECONDS = 25
@@ -100,7 +105,10 @@ async def run_elder_call(
             audio,
             settings,
             toolbox,
-            llm or LiteLLMService(settings, elder_prompt(known, toolbox), lambda: reminder(call)),
+            llm
+            or LiteLLMService(
+                settings, elder_prompt(known, toolbox), lambda: reminder(call, outbound)
+            ),
             ELDER,
             greet,
         )
@@ -142,8 +150,7 @@ def elder_toolbox(call: Call, settings: Settings, outbound: OutboundCalls) -> To
 
 def elder_prompt(known: str, toolbox: Toolbox) -> str:
     now = datetime.now(_INDIA)
-    tomorrow = now + timedelta(days=1)
-    today = f"It is {now:%A, %d %B %Y, %I:%M %p} in India. Tomorrow is {tomorrow:%A, %d %B}."
+    today = f"It is {now:%A, %d %B %Y, %I:%M %p} in India.\n{coming_days(now)}"
     parts = [
         SYSTEM_PROMPT,
         f"# Right now\n{today}",
@@ -154,21 +161,29 @@ def elder_prompt(known: str, toolbox: Toolbox) -> str:
     return "\n\n".join(parts)
 
 
-def reminder(call: Call) -> str:
+def reminder(call: Call, outbound: OutboundCalls | None = None) -> str:
     """What matters most for the next reply. Without it, the model often misses these."""
     language = LANGUAGE_NAMES[call.language]
     if call.language == "en-IN" and call.indian_language:
         home = LANGUAGE_NAMES[call.indian_language]
         reply = (
-            f"Reply in English, unless they were reading something aloud: then reply in {home}. "
-            f"To explain what they read, use explain_document with {call.indian_language}."
+            f"Reply in English. Only if they were clearly reading a letter aloud, reply in {home} "
+            f"and use explain_document with {call.indian_language}."
         )
     else:
         reply = f"Reply in {language}."
-    return (
-        f"{reply} If they may be in danger, unwell, or being cheated, use flag_emergency before "
-        "you answer, once. Use a tool for facts. Keep it to three short sentences at most."
+    phone_call = outbound.status(call) if outbound else ""
+    tasks = (
+        f"What they wanted before their latest message:\n{call.tasks}\nTheir latest message counts "
+        "more. Take the next step yourself when you can.\n"
+        if call.tasks
+        else ""
     )
+    return (
+        f"{tasks}{phone_call} {reply} If they may be in danger, unwell, or being "
+        "cheated, use flag_emergency before you answer, once. Use a tool for facts. Keep it to "
+        "three short sentences at most."
+    ).strip()
 
 
 async def run_outbound_call(
@@ -187,8 +202,9 @@ async def run_outbound_call(
         language=errand.language,
         store=parent.store,
         elder_id=parent.elder_id,
+        other_line=parent,
     )
-    outbound.line = call
+    parent.other_line = outbound.line = call
     outbound.answered.set()
     call.record("outbound_connected", "system", errand.who)
     if llm is None:
@@ -199,7 +215,10 @@ async def run_outbound_call(
     async def speak_first(parts: CallPipeline) -> None:
         nonlocal watcher
         watcher = asyncio.create_task(_hang_up_when_asked(outbound, parts))
-        opening = {"role": "user", "content": "[Update] They have answered. Start speaking."}
+        # While they hold, another language is somebody else in the room.
+        parts.language.locked = lambda: outbound.on_hold
+        news = " ".join(["[Update] They have answered. Start speaking.", *outbound.news])
+        opening = {"role": "user", "content": news}
         await parts.worker.queue_frame(LLMMessagesAppendFrame([opening], run_llm=True))
 
     try:
@@ -219,16 +238,27 @@ async def run_outbound_call(
             watcher.cancel()
         if not outbound.outcome.done():
             outbound.finish(await _outcome_from_transcript(call, outbound, settings))
+        outbound.closed.set()
 
 
 def outbound_prompt(errand: Errand) -> str:
+    now = datetime.now(_INDIA)
     return OUTBOUND_PROMPT.format(
         who=errand.who,
         goal=errand.goal,
         background=errand.background or "None",
+        elder_conversation=errand.elder_conversation or "Nothing yet.",
+        earlier_calls=errand.earlier_calls or "None.",
         language=LANGUAGE_NAMES[errand.language],
-        today=f"{datetime.now(_INDIA):%A, %d %B %Y}",
+        today=f"{now:%A, %d %B %Y}",
+        coming_days=coming_days(now),
     )
+
+
+def coming_days(now: datetime) -> str:
+    """Models often get weekdays wrong when they have to work them out."""
+    days = [now + timedelta(days=ahead) for ahead in range(1, 22)]
+    return "Coming days: " + ", ".join(f"{day:%a %d %b}" for day in days) + "."
 
 
 def outbound_reminder(call: Call, on_hold: bool = False) -> str:
@@ -236,22 +266,28 @@ def outbound_reminder(call: Call, on_hold: bool = False) -> str:
     speak = f"Speak {LANGUAGE_NAMES[call.language]}."
     if on_hold:
         return (
-            f"{speak} You are still waiting for the elder's answer, and it will come as an "
-            "[Update]. Until "
-            "then, only thank them for holding, in a few words. If they cannot wait, ask until "
-            "when the elder can decide, then use finish_call."
+            f"{speak} The elder is still answering, and it will reach you as an [Update]. If "
+            "this person has just said something that changes the choice, such as another option, "
+            "use ask_elder again with the whole question. Otherwise only thank them for holding, "
+            "in a few words. If they cannot wait, say that you will phone back, and use "
+            "finish_call."
         )
     answers = sum(line["role"] == "third_party" for line in call.transcript)
     if answers >= _ENOUGH_ANSWERS:
         return (
             f"{speak} You have taken enough of their time. Use finish_call now with what you have."
         )
+    if answers >= _MANY_ANSWERS:
+        speak += (
+            " You have asked a lot already. If they have agreed, or have told you what they can, "
+            "use finish_call now, even if small details are missing."
+        )
     return (
-        f"{speak} Only the place can hear you, not the elder. If this is a wrong number, or they "
-        "have twice said they do not know, use finish_call. If they need a choice, a yes or a "
-        "detail from the elder that you were not given, use ask_elder. If their answer leaves the "
-        "elder stuck, ask for the most useful way forward. If the elder could act on what you "
-        "know, use finish_call. Ask only one short question."
+        f"{speak} Only the place can hear you, not the elder. First look for the answer in what "
+        "you already know. If they need a choice, a yes or a detail from the elder that you were "
+        "not given, use ask_elder: never put that question to this person. If their answer "
+        "leaves the elder stuck, ask for the most useful way forward. If the goal is reached, or "
+        "they have twice said they do not know, use finish_call. Ask only one short question."
     )
 
 
@@ -267,6 +303,15 @@ _NO_NEED_TO_ASK = {
     "check_if_they_need_anything_else": "Use finish_call if the elder could act on what you know.",
 }
 
+_WHY_FINISH = (
+    "goal_reached",
+    "not_possible_here",
+    "elder_must_decide",
+    "elder_chose_another_place",
+    "they_cannot_wait",
+    "wrong_number_or_no_help",
+)
+
 
 def _outbound_tools(
     outbound: OutboundCall, calls: OutboundCalls, call: Call, transport: BaseTransport
@@ -276,9 +321,20 @@ def _outbound_tools(
             return {"error": f"The elder was not asked. {advice}"}
         return calls.ask_elder(outbound, question)
 
-    async def finish_call(outcome: str) -> Result:
+    async def finish_call(why: str, outcome: str, last_words: str) -> Result:
+        # Hanging up is the one thing that cannot be undone, so check that it makes sense.
+        if outbound.on_hold and why != "they_cannot_wait":
+            # An empty `say` ends the agent's turn, so that it waits instead of trying again.
+            return {"error": "The elder is still answering. Wait for the [Update].", "say": ""}
+        # Insist only if the elder has not been asked at all: they may accept none of the choices.
+        never_asked = outbound.questions_asked == 0
+        if why == "elder_must_decide" and never_asked and outbound.can_ask_elder:
+            return {"error": "Do not hang up yet. The elder is on the line: use ask_elder now."}
         outbound.finish(outcome)
-        return {"done": True}
+        return {"done": True, "say": last_words}
+
+    async def speak(words: str) -> Result:
+        return {"spoken": True, "say": words}
 
     async def press_keys(keys: str) -> Result:
         if not all(key in "0123456789*#" for key in keys):
@@ -289,20 +345,44 @@ def _outbound_tools(
 
     return [
         Tool(
+            name="speak",
+            description="Say something to the person who answered the phone. They work at the "
+            "place you called. The elder cannot hear it.",
+            run=speak,
+            parameters={
+                "words": {
+                    "type": "string",
+                    "description": "One or two short spoken sentences, in the language you are "
+                    "speaking with them. Ask only what the staff of this place can know or do.",
+                }
+            },
+            logged=False,
+        ),
+        Tool(
             name="finish_call",
-            description="End this phone call, once the elder could act on what you have learned or "
-            "you have tried every sensible way forward.",
+            description="End this phone call, once the elder has what they wanted or you have "
+            "tried every sensible way forward.",
             run=finish_call,
             parameters={
+                "why": {
+                    "type": "string",
+                    "enum": list(_WHY_FINISH),
+                    "description": "Choose the one that is really true.",
+                },
                 "outcome": {
                     "type": "string",
                     "description": "What they said, in English, with every time, date, price, "
                     "condition and anything the elder should bring, and what the elder can do "
-                    "next. If something is still unknown, say what you asked and why.",
-                }
+                    "next. Say clearly whether anything was booked. If something is still "
+                    "missing, say exactly what the place needs.",
+                },
+                "last_words": {
+                    "type": "string",
+                    "description": "What you say to this person before you hang up, in the "
+                    "language you are speaking with them: what happens next, thank you, goodbye.",
+                },
             },
             ends_call=True,
-            then_say=THANK_YOU_GOODBYE,
         ),
         Tool(
             name="ask_elder",
@@ -372,6 +452,7 @@ async def _converse(
         silence_ms=silence_ms,
     )
     worker = parts.worker
+    parts.language.clean = call.without_echo
     said_one_moment = False
     # From when the other person starts speaking until Purti has started to reply.
     their_turn = False
@@ -381,6 +462,7 @@ async def _converse(
             return
         at = datetime.now(UTC).isoformat()
         call.transcript.append({"role": speaker, "text": text, "lang": language, "t": at})
+        call.journal.append(f"{'Purti' if speaker == 'agent' else 'Elder'}: {text}")
         if language not in call.languages_used:
             call.languages_used.append(language)
         message = {"type": "transcript", "speaker": speaker, "text": text, "language": language}
@@ -392,17 +474,21 @@ async def _converse(
         # Shielded, so an interruption cannot stop something halfway, such as deleting data.
         result = await asyncio.shield(toolbox.execute(name, dict(params.arguments)))
         succeeded = "error" not in result
-        phrase = toolbox[name].then_say if succeeded else None
+        phrases = toolbox[name].then_say if succeeded else None
+        speech = phrases[call.language] if phrases else result.get("say")
+        if phrases and parts.voice.words_in_reply >= _WORDS_THAT_REPLACE_A_PHRASE:
+            speech = ""
         await params.result_callback(
-            result, properties=FunctionCallResultProperties(run_llm=False) if phrase else None
+            result,
+            properties=None if speech is None else FunctionCallResultProperties(run_llm=False),
         )
-        if phrase:
-            await worker.queue_frame(TTSSpeakFrame(phrase[call.language]))
+        if speech:
+            await worker.queue_frame(TTSSpeakFrame(speech))
         if succeeded and toolbox[name].ends_call:
             await worker.stop_when_done()
 
-    async def notify(news: str) -> None:
-        """Pass on news as soon as nobody is speaking."""
+    async def notify(news: str, still_true: Callable[[], bool] | None = None) -> None:
+        """Pass on news as soon as nobody is speaking, unless it is out of date by then."""
         quiet_since = None
         loop = asyncio.get_running_loop()
         give_up = loop.time() + _LONGEST_WAIT_FOR_QUIET
@@ -414,6 +500,9 @@ async def _converse(
                 if loop.time() - quiet_since >= _QUIET_SECONDS:
                     break
             await asyncio.sleep(0.1)
+        if still_true and not still_true():
+            return
+        toolbox.new_turn()
         message = {"role": "user", "content": f"[Update] {news}"}
         await worker.queue_frame(LLMMessagesAppendFrame([message], run_llm=True))
 
@@ -430,7 +519,7 @@ async def _converse(
         async def on_tools_started(_service, calls) -> None:
             nonlocal said_one_moment
             slow = any(c.function_name in toolbox and toolbox[c.function_name].slow for c in calls)
-            if slow and not said_one_moment and not parts.voice.reply_has_words:
+            if slow and not said_one_moment and not parts.voice.words_in_reply:
                 said_one_moment = True
                 # Someone reading out an English letter still speaks Kannada or Hindi to Purti.
                 language = calls[0].arguments.get("explain_in")
@@ -441,17 +530,24 @@ async def _converse(
     async def on_user_started(_aggregator, _strategy) -> None:
         nonlocal their_turn
         their_turn = True
+        call.last_heard = time.monotonic()
         # Pipecat interrupts the pipeline too, but that waits up to a second for the speech
         # service to reconnect. Going straight to the output makes Purti stop at once.
         await transport.output().queue_frame(InterruptionFrame())
 
     @parts.aggregators.user().event_handler("on_user_turn_stopped")
     async def on_user_turn(_aggregator, _strategy, message) -> None:
-        nonlocal said_one_moment
+        nonlocal said_one_moment, their_turn
+        if not message.content.strip():
+            their_turn = False  # Only a noise, so do not wait for a reply to it.
+            return
         said_one_moment = False
         toolbox.new_turn()
+        call.last_heard = time.monotonic()
         call.heard(parts.language.language)
         await record(roles.heard, roles.other, message.content, call.language)
+        if roles is ELDER:
+            call.save(update_tasks(call, settings))
 
     @parts.aggregators.assistant().event_handler("on_assistant_turn_started")
     async def on_agent_started(_aggregator) -> None:
@@ -460,6 +556,7 @@ async def _converse(
 
     @parts.aggregators.assistant().event_handler("on_assistant_turn_stopped")
     async def on_agent_turn(_aggregator, message) -> None:
+        call.spoke(message.content)
         await record(roles.said, "agent", message.content, parts.voice.language)
 
     @parts.latency.event_handler("on_latency_measured")
@@ -490,13 +587,14 @@ async def _converse(
         call.notify = call.say = None
         call.record("call_ended", "system")
         await call.finish_saving()
+        forget = call.forget or (roles is THIRD_PARTY and call.other_line.forget)
         await call.store.update(
             "calls",
             {"id": call.id},
             {
                 "status": status,
                 "ended_at": datetime.now(UTC).isoformat(),
-                "transcript": [] if call.forget else call.transcript,
+                "transcript": [] if forget else call.transcript,
                 "languages_used": call.languages_used,
             },
         )

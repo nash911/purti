@@ -49,7 +49,7 @@ async def load_context(call: Call) -> str:
         store.fetch("elders", {"id": call.elder_id}, limit=1),
         store.fetch("memory_notes", elder, order_by="created_at", desc=True, limit=10),
         store.fetch("family_contacts", elder),
-        store.fetch("calls", elder, order_by="started_at", desc=True, limit=8),
+        store.fetch("calls", elder, order_by="started_at", desc=True, limit=20),
     )
     person = profile.rows[0] if profile.rows else {}
     lines = []
@@ -62,7 +62,9 @@ async def load_context(call: Call) -> str:
         lines.append(f"Medicines: {listed}")
     lines += [f"Family: {member['name']} ({member['relation']})" for member in family.rows]
     lines += [f"Remembered: {note['content']}" for note in notes.rows]
-    summaries = [row for row in calls.rows if row.get("summary")][:3]
+    # Errands can mention health, so they are left for `look_back`, when the elder asks.
+    own = [row for row in calls.rows if row.get("channel") != "outbound_third_party"]
+    summaries = [row for row in own if row.get("summary")][:3]
     lines += [f"Call on {str(row['started_at'])[:10]}: {row['summary']}" for row in summaries]
     if lines:
         call.record("memory_loaded", "system", payload={"items": len(lines)})

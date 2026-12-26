@@ -5,8 +5,10 @@ Both calls run in this process, so the answer goes straight from one to the othe
 
 import asyncio
 import logging
+import re
+import time
 from collections.abc import Coroutine
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -14,20 +16,28 @@ from uuid import uuid4
 import httpx
 
 from purti_shared.config import Settings
+from purti_shared.db import Row
 from purti_shared.documents import LANGUAGE_NAMES
 from purti_shared.models import Language
 
-from .language import STILL_CHECKING
+from .language import STILL_CHECKING, SUPPORTED
 from .state import Call
+from .tasks import update_tasks
 
 logger = logging.getLogger(__name__)
 
 ANSWER_SECONDS = 45  # A little longer than the api lets the phone ring.
 _POLL_SECONDS = 2
-# While the other person holds: how often to reassure them, and when to stop waiting.
-_REASSURE_SECONDS = 15
-_HOLD_SECONDS = 60
-_MAX_QUESTIONS = 3
+# While the other person holds. Silence is counted from the elder's last words, so nobody is
+# cut off while they are still thinking aloud or asking something.
+_REASSURE_SECONDS = 20
+_ASK_AGAIN_SECONDS = 45
+_ELDER_SILENT_SECONDS = 150
+_LONGEST_HOLD_SECONDS = 300
+_MAX_QUESTIONS = 8
+# Between two calls, so that the first line is really free.
+_REDIAL_SECONDS = 2
+_LONGEST_GOODBYE_SECONDS = 20
 _UNREACHABLE = ("busy", "no_answer", "failed", "completed")
 
 _REFUSALS = {
@@ -43,28 +53,39 @@ class Errand:
     goal: str
     language: Language
     background: str = ""
+    call_back: bool = False  # A place that Purti has phoned before.
+    # Filled in when the call is placed.
+    elder_conversation: str = ""
+    earlier_calls: str = ""
 
 
 def place_is_waiting(who: str, question: str) -> str:
     return (
         f"{who} is holding on the phone and needs an answer: {question}\n"
-        "Ask the elder now, in one short sentence with the choices they have. When they answer, "
-        "pass it on straight away with tell_phone_call."
+        "If the elder has already told you the answer, pass it on with tell_phone_call without "
+        "asking. Otherwise ask the elder now, in one short sentence with the choices they have."
     )
 
 
-def call_ended(who: str, outcome: str, elder_has_spoken: bool = True) -> str:
+def call_ended(who: str, outcome: str, elder_has_spoken: bool = True, up_next: str = "") -> str:
     # The agent has mistaken the place's "yes" for the elder's, so say what is certain.
     not_asked = (
         "The elder was not asked anything during that call. If the outcome says that they chose "
         "or agreed to something they never told you, it is a mistake: ask them now.\n"
     )
+    then = (
+        f"You are phoning {up_next} next, so do not call it yourself. Tell the elder the result "
+        "in one sentence."
+        if up_next
+        else "Now look at everything the elder still wants done. If you know enough for the next "
+        "step, do it now without asking. If the place still needs something from the elder, ask "
+        "for it: when they answer, use tell_phone_call and it phones them back. Otherwise tell "
+        "them the result and what they can do next. Never tell the elder to phone somewhere "
+        "themselves, and never guess what the call did not find out."
+    )
     return (
         f"Your phone call to {who} has ended. Outcome: {outcome}\n"
-        f"{'' if elder_has_spoken else not_asked}"
-        "If the elder still cannot do what they wanted because something was not asked, phone "
-        "again now with that as the goal, without asking for permission. Otherwise tell them the "
-        "result and what they can do next. Never guess what the call did not find out."
+        f"{'' if elder_has_spoken else not_asked}{then}"
     )
 
 
@@ -75,19 +96,31 @@ class OutboundCall:
     errand: Errand
     answered: asyncio.Event = field(default_factory=asyncio.Event)
     hang_up: asyncio.Event = field(default_factory=asyncio.Event)
+    closed: asyncio.Event = field(default_factory=asyncio.Event)  # The line is free again.
     outcome: asyncio.Future[str] = field(
         default_factory=lambda: asyncio.get_running_loop().create_future()
     )
 
     line: Call | None = None  # The conversation with the place, once they have answered.
+    news: list[str] = field(default_factory=list)  # From the elder, before they answered.
     waiting_for_elder: asyncio.Task | None = None
+    question: str = ""  # What the elder is being asked.
     questions_asked: int = 0
-    elder_is_silent: bool = False  # They did not answer the last question in time.
+    gave_up_at: float | None = None  # When the elder went quiet, until they speak again.
     elder_has_spoken: bool = False  # Whether anything from the elder reached this call.
 
     @property
     def on_hold(self) -> bool:
         return self.waiting_for_elder is not None and not self.waiting_for_elder.done()
+
+    @property
+    def elder_is_silent(self) -> bool:
+        return self.gave_up_at is not None and self.parent.last_heard <= self.gave_up_at
+
+    @property
+    def can_ask_elder(self) -> bool:
+        reachable = self.parent.notify is not None and not self.elder_is_silent
+        return reachable and self.questions_asked < _MAX_QUESTIONS
 
     def stop_waiting(self) -> None:
         if self.waiting_for_elder:
@@ -104,18 +137,172 @@ class OutboundCalls:
     def __init__(self, settings: Settings):
         self._settings = settings
         self._calls: dict[str, OutboundCall] = {}
+        # For each elder's call: the place to phone next, and the last one phoned.
+        self._next: dict[str, Errand] = {}
+        self._last: dict[str, Errand] = {}
+        self._results: dict[str, str] = {}
+        self._talked: dict[str, tuple[str, float]] = {}  # Who we last spoke to, until when.
         self._tasks: set[asyncio.Task] = set()
 
     def get(self, call_id: str) -> OutboundCall | None:
         return self._calls.get(call_id)
 
-    async def start(self, parent: Call, errand: Errand) -> dict:
-        """Start ringing. The outcome reaches the elder's call later, through `parent.notify`."""
-        if any(call.parent is parent for call in self._calls.values()):
-            return {"error": "You are already on a phone call for the elder. Wait for the answer."}
+    async def start(self, parent: Call, errand: Errand, *, elder_answered: bool = False) -> dict:
+        """Phone a place, now or as soon as the line is free.
+
+        The outcome reaches the elder's call later, through `parent.notify`.
+        """
+        who, until = self._talked.get(parent.id, ("", 0.0))
+        if not elder_answered and same_place(who, errand.who) and parent.last_heard <= until:
+            # Asking the same people again, with nothing new to say, only annoys them.
+            return {
+                "error": f"You have just spoken to {who}, and the elder has said nothing since. "
+                "Do not phone them again. Tell the elder what you found out and what is still "
+                "unknown, and let them decide."
+            }
+        current = self._current(parent)
+        if current is None:
+            return await self._begin(parent, errand)
+        here = current.errand.who
+        if not current.outcome.done():
+            if same_place(here, errand.who):
+                return {
+                    "error": f"You are on the phone with {here} right now. To tell or ask them "
+                    "something, use tell_phone_call. To phone a different place of the same "
+                    'kind, give it a name that shows this, such as "another shop nearby".'
+                }
+            self._send(
+                current,
+                f"After this call you will phone {errand.who}, because the elder wants this: "
+                f"{errand.goal}. If that means they no longer need {here}, thank them and use "
+                "finish_call. Otherwise finish what you are doing here first.",
+            )
+        waiting = self._next.get(parent.id)
+        if waiting and same_place(waiting.who, errand.who):
+            return {
+                "status": "next",
+                "advice": f"This was already arranged. You will phone {waiting.who} next by "
+                "itself, so there is nothing more to do now.",
+            }
+        self._next[parent.id] = errand
+        return {
+            "status": "next",
+            "advice": f"Tell the elder in {LANGUAGE_NAMES[parent.language]}, in one short "
+            f"sentence, that you are finishing with {here} and will phone {errand.who} right "
+            "after. It happens by itself. The line is not busy, so do not say that it is.",
+        }
+
+    async def tell(self, parent: Call, message: str, only_thanks: bool = False) -> dict:
+        """Pass on something from the elder, phoning the place back if the call has ended."""
+        current = self._current(parent)
+        if current and not current.outcome.done():
+            return self._pass_on(current, message)
+        last = self._last.get(parent.id)
+        if last is None:
+            return {"error": "You have not phoned anyone yet. Use make_phone_call."}
+        if only_thanks:
+            return {"status": "not needed", "advice": "That call has ended with thanks already."}
+        goal = f"{message} (Earlier goal: {last.goal})"
+        result = await self.start(
+            parent, replace(last, goal=goal, call_back=True), elder_answered=True
+        )
+        if "error" not in result:
+            result["advice"] = (
+                f"Tell the elder in {LANGUAGE_NAMES[parent.language]}, in one short sentence, "
+                f"that you are phoning {last.who} back to tell them. Nothing is settled yet."
+            )
+        return result
+
+    def status(self, parent: Call) -> str:
+        """What the elder's agent must keep in mind about a phone call that is going on."""
+        current, waiting = self._current(parent), self._next.get(parent.id)
+        then = f" You will phone {waiting.who} next, by itself." if waiting else ""
+        if current is None or current.outcome.done():
+            # The elder may speak before the news of the outcome has reached the agent.
+            return f"{self._results.get(parent.id, '')}{then}".strip()
+        who = current.errand.who
+        if current.on_hold:
+            return (
+                f"{who} is holding on the phone, waiting for the elder to answer this: "
+                f"{current.question} If the elder's words answer any part of it, or are a "
+                f"question or wish for {who}, use tell_phone_call now, before you search or "
+                "reply. If they want a different place instead, use make_phone_call for it. If "
+                f"they only asked you something, answer it and ask them again.{then}"
+            )
+        return (
+            f"You are on the phone with {who} for the elder and will get an [Update]. They know "
+            "the goal you gave. Only if the elder has just said something new that they should "
+            f"know, use tell_phone_call.{then}"
+        )
+
+    def ask_elder(self, outbound: OutboundCall, question: str) -> dict:
+        """Put a question to the elder while the place holds. The answer comes through `tell`."""
+        if outbound.elder_is_silent:
+            return {
+                "error": "The elder is not answering, so do not hold again. Say that you will "
+                "phone back when they have decided, and use finish_call."
+            }
+        if not outbound.can_ask_elder:
+            return {"error": "The elder cannot be asked again. Go on with what you know."}
+        outbound.questions_asked += 1
+        outbound.question = question
+        if outbound.on_hold:  # The place has added something while the elder was thinking.
+            self._ask(outbound, place_is_waiting(outbound.errand.who, question))
+        else:
+            outbound.waiting_for_elder = asyncio.create_task(self._hold(outbound))
+        return {"status": "asking", "advice": "Their answer will reach you as an [Update]."}
+
+    def end_all_for(self, parent: Call) -> None:
+        """The elder has gone, so there is nobody to bring an answer to."""
+        self._next.pop(parent.id, None)
+        self._last.pop(parent.id, None)
+        self._results.pop(parent.id, None)
+        self._talked.pop(parent.id, None)
+        for call in list(self._calls.values()):
+            if call.parent is parent:
+                call.hang_up.set()
+                call.finish("")
+                del self._calls[call.id]
+
+    def _current(self, parent: Call) -> OutboundCall | None:
+        return next((c for c in self._calls.values() if c.parent is parent), None)
+
+    def _pass_on(self, outbound: OutboundCall, message: str) -> dict:
+        outbound.stop_waiting()
+        outbound.elder_has_spoken = True
+        outbound.gave_up_at = None
+        self._send(
+            outbound,
+            f"The elder says: {message}\nTell {outbound.errand.who} what they need from this, "
+            "and carry on. If it does not answer everything they asked for, get the rest with "
+            "ask_elder.",
+        )
+        return {
+            "status": "passed on",
+            "advice": f"Tell the elder in {LANGUAGE_NAMES[outbound.parent.language]}, in a few "
+            "words, that you are telling them now. If they also asked you for something else, do "
+            "that too. Nothing is booked or settled until the [Update] says so, so do not say "
+            "that it is.",
+        }
+
+    def _send(self, outbound: OutboundCall, news: str) -> None:
+        if outbound.line is None or outbound.line.notify is None:
+            outbound.news.append(news)
+            return
+        language = LANGUAGE_NAMES[outbound.line.language]
+        self._run(outbound.line.notify(f"{news} Speak {language}."))
+
+    async def _begin(self, parent: Call, errand: Errand) -> dict:
         outbound = OutboundCall(id=str(uuid4()), parent=parent, errand=errand)
         self._calls[outbound.id] = outbound
         try:
+            earlier, language = await _earlier_calls(parent, errand)
+            outbound.errand = self._last[parent.id] = replace(
+                errand,
+                language=language or errand.language,
+                earlier_calls=earlier,
+                elder_conversation="\n".join(parent.journal[-40:]),
+            )
             await parent.store.insert(
                 "calls",
                 {
@@ -131,10 +318,10 @@ class OutboundCalls:
             )
             number, refusal = await self._dial(outbound.id)
         except BaseException:
-            del self._calls[outbound.id]
+            self._calls.pop(outbound.id, None)
             raise
         if refusal:
-            del self._calls[outbound.id]
+            self._calls.pop(outbound.id, None)
             await parent.store.update("calls", {"id": outbound.id}, {"status": "failed"})
             return {
                 "error": refusal,
@@ -151,77 +338,51 @@ class OutboundCalls:
             "sentence, that you are calling now. You do not have the answer yet.",
         }
 
-    def ask_elder(self, outbound: OutboundCall, question: str) -> dict:
-        """Put a question to the elder while the place holds. The answer comes through `tell`."""
-        if outbound.on_hold:
-            return {"error": "You have already asked the elder. Wait for their answer."}
-        if outbound.elder_is_silent:
-            return {
-                "error": "The elder is not answering, so do not hold again. Ask until when they "
-                "can decide, then use finish_call."
-            }
-        if outbound.questions_asked >= _MAX_QUESTIONS:
-            return {"error": "You have asked the elder enough. Finish with what you have."}
-        if outbound.parent.notify is None:
-            return {"error": "The elder cannot be reached. Go on with what you know."}
-        outbound.questions_asked += 1
-        outbound.waiting_for_elder = asyncio.create_task(self._hold(outbound, question))
-        return {"status": "asking", "advice": "Their answer will reach you as an [Update]."}
-
-    async def tell(self, parent: Call, message: str) -> dict:
-        """Pass something from the elder to the call that is running for them."""
-        outbound = next((c for c in self._calls.values() if c.parent is parent), None)
-        if outbound is None or outbound.outcome.done():
-            return {
-                "error": "That phone call has already ended.",
-                "advice": "If this still needs to reach them, phone again with it as the goal.",
-            }
-        if outbound.line is None or outbound.line.notify is None:
-            return {"error": "Nobody has picked up yet. Try again once they have."}
-        outbound.stop_waiting()
-        outbound.elder_has_spoken = True
-        outbound.elder_is_silent = False
-        language = LANGUAGE_NAMES[outbound.line.language]
-        news = f"The elder says: {message}\nTell {outbound.errand.who} this now, in {language}."
-        self._run(outbound.line.notify(news))
-        return {
-            "status": "passed on",
-            "advice": f"Tell the elder in {LANGUAGE_NAMES[parent.language]}, in a few words, that "
-            "you are telling them now. Nothing is booked or settled until the [Update] says so, "
-            "so do not say that it is.",
-        }
-
-    def end_all_for(self, parent: Call) -> None:
-        """The elder has gone, so there is nobody to bring an answer to."""
-        for call in list(self._calls.values()):
-            if call.parent is parent:
-                call.hang_up.set()
-                call.finish("")
-                del self._calls[call.id]
-
     def _run(self, work: Coroutine[Any, Any, None]) -> None:
         task = asyncio.create_task(work)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _hold(self, outbound: OutboundCall, question: str) -> None:
-        parent, line = outbound.parent, outbound.line
-        # Finding a pause in the elder's call can take a while, so do it alongside.
-        self._run(parent.notify(place_is_waiting(outbound.errand.who, question)))
-        for _ in range(round(_HOLD_SECONDS / _REASSURE_SECONDS) - 1):
-            await asyncio.sleep(_REASSURE_SECONDS)
-            if line and line.say:
-                await line.say(STILL_CHECKING)
-        await asyncio.sleep(_REASSURE_SECONDS)
-        outbound.elder_is_silent = True
-        if line and line.notify:
-            # Not awaited: `tell` may cancel this task, and the news must still arrive.
-            self._run(
-                line.notify(
-                    "The elder has not answered yet. Do not keep the person waiting. Ask whatever "
-                    "else you need, such as until when they can decide, then use finish_call."
-                )
-            )
+    def _ask(self, outbound: OutboundCall, news: str) -> None:
+        """Finding a pause in the elder's call takes a while. They may answer before that."""
+        question = outbound.question
+        waiting = outbound.waiting_for_elder
+
+        def still_open() -> bool:
+            same = outbound.waiting_for_elder is waiting or waiting is None
+            return same and outbound.on_hold and outbound.question == question
+
+        self._run(outbound.parent.notify(news, still_open))
+
+    async def _hold(self, outbound: OutboundCall) -> None:
+        """Keep the place on the line for as long as the elder is still taking part."""
+        parent, who = outbound.parent, outbound.errand.who
+        self._ask(outbound, place_is_waiting(who, outbound.question))
+        clock = asyncio.get_running_loop().time
+        started = reassured = clock()
+        asked_again = False
+        while True:
+            await asyncio.sleep(min(1, _REASSURE_SECONDS))
+            now = clock()
+            quiet = now - max(started, parent.last_heard)
+            if quiet >= _ELDER_SILENT_SECONDS or now - started >= _LONGEST_HOLD_SECONDS:
+                break
+            if quiet < _ASK_AGAIN_SECONDS:
+                asked_again = False
+            elif not asked_again and parent.notify:
+                asked_again = True
+                news = f"{who} is still holding: {outbound.question}\nGently ask the elder again."
+                self._ask(outbound, news)
+            if now - reassured >= _REASSURE_SECONDS and outbound.line and outbound.line.say:
+                reassured = now
+                await outbound.line.say(STILL_CHECKING)
+        outbound.gave_up_at = clock()
+        self._send(
+            outbound,
+            "The elder has not decided yet, so do not keep the person waiting. Say that you will "
+            "phone back once they have. Ask until when that is possible if it matters, then use "
+            "finish_call.",
+        )
 
     async def _dial(self, call_id: str) -> tuple[str | None, str | None]:
         """Ask the api to place the call. Returns the masked number, or why it was refused."""
@@ -245,13 +406,37 @@ class OutboundCalls:
         parent, who = outbound.parent, outbound.errand.who
         if not await self._is_answered(outbound):
             outbound.finish("Nobody answered the phone.")
+            outbound.closed.set()
         outcome = await outbound.outcome
-        self._calls.pop(outbound.id, None)
         if outbound.hang_up.is_set():
             return
+        if outbound.answered.is_set():
+            self._talked[parent.id] = (who, time.monotonic())
         parent.record("outbound_result", "agent", outcome, payload={"to": who})
+        self._results[parent.id] = f"Your last phone call, to {who}, has ended: {outcome}"
+        parent.journal.append(f"[Phone call to {who} ended. {outcome}]")
+        if not parent.forget:
+            await parent.store.update("calls", {"id": outbound.id}, {"summary": outcome})
+        up_next = self._next.get(parent.id)
+        await update_tasks(parent, self._settings)
         if parent.notify:
-            await parent.notify(call_ended(who, outcome, outbound.elder_has_spoken))
+            next_place = up_next.who if up_next else ""
+            news = call_ended(who, outcome, outbound.elder_has_spoken, next_place)
+            self._run(parent.notify(news))
+        try:
+            async with asyncio.timeout(_LONGEST_GOODBYE_SECONDS):
+                await outbound.closed.wait()
+        except TimeoutError:
+            logger.warning("Call %s took too long to close", outbound.id)
+        await asyncio.sleep(_REDIAL_SECONDS)
+        if self._calls.pop(outbound.id, None) is None:
+            return  # The elder has left.
+        if errand := self._next.pop(parent.id, None):
+            result = await self._begin(parent, errand)
+            if "error" in result and parent.notify:
+                await parent.notify(
+                    f"You could not phone {errand.who}. {result['error']} Tell the elder."
+                )
 
     async def _is_answered(self, outbound: OutboundCall) -> bool:
         deadline = asyncio.get_running_loop().time() + ANSWER_SECONDS
@@ -268,3 +453,73 @@ class OutboundCalls:
             if status in _UNREACHABLE and not outbound.answered.is_set():
                 return False
         return outbound.answered.is_set() or outbound.outcome.done()
+
+
+# Words that do not help to tell two places apart, and cities with two names.
+_COMMON_WORDS = {"the", "a", "of", "in", "at", "reception", "desk", "office", "company", "local"}
+_SAME_CITY = {"bengaluru": "bangalore", "mysuru": "mysore", "mumbai": "bombay"}
+
+
+def same_place(one: str, other: str) -> bool:
+    """The agent words a name a little differently each time, so compare loosely."""
+    first, second = _name_words(one), _name_words(other)
+    if not first or not second:
+        return one.strip().lower() == other.strip().lower()
+    return len(first & second) / len(first | second) >= 0.6
+
+
+def _name_words(name: str) -> set[str]:
+    words = re.findall(r"\w+", name.lower())
+    return {_SAME_CITY.get(word, word) for word in words} - _COMMON_WORDS
+
+
+def _conversation(transcript: list[dict], *, them: str, last: int) -> str:
+    lines = [
+        f"{'Purti' if line['role'] == 'agent' else them}: {line['text']}" for line in transcript
+    ]
+    return "\n".join(lines[-last:])
+
+
+async def _earlier_calls(parent: Call, errand: Errand) -> tuple[str, Language | None]:
+    """What Purti learned on earlier errands, and the language this place prefers."""
+    owner = {"elder_id": parent.elder_id} if parent.elder_id else {"parent_call_id": parent.id}
+    found = await parent.store.fetch(
+        "calls",
+        {**owner, "channel": "outbound_third_party"},
+        order_by="started_at",
+        desc=True,
+        limit=10,
+    )
+    language: Language | None = None
+    same: list[str] = []
+    others: list[str] = []
+    for row in found.rows:
+        name, outcome = str(row.get("outbound_target_label")), row.get("summary")
+        when = _spoken_time(row)
+        if not (errand.call_back and same_place(name, errand.who)):
+            if outcome and len(others) < 3:
+                others.append(f"- {name}, {when}: {outcome}")
+            continue
+        transcript = row.get("transcript") or []
+        theirs = [line.get("lang") for line in transcript if line["role"] == "third_party"]
+        if not theirs or len(same) == 2:
+            continue
+        if language is None and theirs[-1] in SUPPORTED:
+            language = theirs[-1]
+        said = _conversation(transcript, them="They", last=24)
+        same.append(f"You phoned this same place {when}:\n{said}\nIt ended with: {outcome}")
+    parts = list(reversed(same))
+    if others:
+        parts.append("Calls to other places, not this one:\n" + "\n".join(reversed(others)))
+    return "\n\n".join(parts), language
+
+
+def _spoken_time(row: Row) -> str:
+    try:
+        started = datetime.fromisoformat(str(row["started_at"]))
+        minutes = round((datetime.now(UTC) - started).total_seconds() / 60)
+    except (KeyError, ValueError, TypeError):
+        return "earlier"
+    if minutes < 60:
+        return f"{max(minutes, 1)} minutes ago"
+    return f"on {started:%d %B}" if minutes > 24 * 60 else f"{round(minutes / 60)} hours ago"

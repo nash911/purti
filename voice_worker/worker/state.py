@@ -1,13 +1,20 @@
 """What is known about one call while it is running."""
 
 import asyncio
+import re
+import time
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from typing import Any
 
 from purti_shared.db import ResilientStore
 from purti_shared.events import record_event
 from purti_shared.models import CallEvent, EventType, Language, Speaker
+
+# When both people are in one room, each phone picks up what Purti says on the other.
+_ECHO_SECONDS = 15
+_ECHO_WORDS = 4
 
 
 @dataclass
@@ -20,18 +27,48 @@ class Call:
     # The last language other than English they spoke. Letters are often read out in English.
     indian_language: Language | None = None
     transcript: list[dict[str, str]] = field(default_factory=list)
+    # What was said and what happened, in order, for the agent to look back on.
+    journal: list[str] = field(default_factory=list)
+    tasks: str = ""  # What the elder still wants done.
+    tasks_seen: int = 0  # How much of the journal the task list covers.
     languages_used: list[str] = field(default_factory=list)
     forget: bool = False  # The elder asked Purti to forget, so save nothing from this call.
-    # Gives the agent news that nobody on the call said. Set once the call is running.
-    notify: Callable[[str], Awaitable[None]] | None = None
+    # Gives the agent news that nobody on the call said, once there is a pause. By then it may be
+    # out of date, so a check can be passed along. Set once the call is running.
+    notify: Callable[..., Awaitable[None]] | None = None
     # Speaks a fixed sentence, given in every language. Set once the call is running.
     say: Callable[[dict[Language, str]], Awaitable[None]] | None = None
+    last_heard: float = 0.0  # When the other person last spoke, on the monotonic clock.
+    other_line: "Call | None" = None  # The call that runs alongside this one.
+    _said: list[tuple[float, str]] = field(default_factory=list)
     _saves: set[asyncio.Task] = field(default_factory=set)
 
     def heard(self, language: Language) -> None:
         self.language = language
         if language != "en-IN":
             self.indian_language = language
+
+    def spoke(self, text: str) -> None:
+        """Note what Purti said here, to recognise its echo on the other line."""
+        self._said = [*self._said[-9:], (time.monotonic(), text)]
+
+    def without_echo(self, text: str) -> str:
+        """Leave out what the microphone picked up from Purti's voice on the other line."""
+        if self.other_line is None:
+            return text
+        words = text.split()
+        since = time.monotonic() - _ECHO_SECONDS
+        for at, said in self.other_line._said:
+            if at < since:
+                continue
+            match = SequenceMatcher(
+                None, [_bare(word) for word in words], [_bare(w) for w in said.split()], False
+            ).find_longest_match()
+            if match.size >= _ECHO_WORDS:
+                del words[match.a : match.a + match.size]
+        if len(words) == len(text.split()):
+            return text
+        return " ".join(words) if len(words) > 1 else ""
 
     def agreed_to_last_question(self) -> bool:
         """Whether the elder has spoken since Purti last asked them something.
@@ -76,3 +113,7 @@ class Call:
 
     async def finish_saving(self) -> None:
         await asyncio.gather(*self._saves, return_exceptions=True)
+
+
+def _bare(word: str) -> str:
+    return re.sub(r"[.,?!;:।]", "", word).lower()

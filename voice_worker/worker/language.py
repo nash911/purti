@@ -1,10 +1,12 @@
 """Follows the language of the conversation, and matches Purti's voice to it."""
 
 import re
+from collections.abc import Callable
 from typing import get_args
 
 from pipecat.frames.frames import (
     Frame,
+    InterruptionFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
@@ -31,12 +33,6 @@ ONE_MOMENT: dict[Language, str] = {
     "hi-IN": "एक मिनट, मैं देखती हूँ।",
     "en-IN": "One moment, let me check.",
 }
-THANK_YOU_GOODBYE: dict[Language, str] = {
-    "kn-IN": "ತುಂಬಾ ಧನ್ಯವಾದಗಳು. ನಮಸ್ಕಾರ.",
-    "hi-IN": "बहुत धन्यवाद। नमस्ते।",
-    "en-IN": "Thank you very much. Goodbye.",
-}
-
 PLEASE_HOLD: dict[Language, str] = {
     "kn-IN": "ಒಂದು ನಿಮಿಷ ಲೈನ್‌ನಲ್ಲಿ ಇರಿ, ಅವರನ್ನು ಕೇಳಿ ಹೇಳುತ್ತೇನೆ.",
     "hi-IN": "एक मिनट लाइन पर रहिए, मैं उनसे पूछकर बताती हूँ।",
@@ -56,8 +52,15 @@ TIME_IS_UP: dict[Language, str] = {
 _KANNADA = re.compile(r"[\u0C80-\u0CFF]")
 _DEVANAGARI = re.compile(r"[\u0900-\u0963\u0966-\u097F]")  # Without the shared danda marks.
 _LATIN = re.compile(r"[A-Za-z]")
-# Replies in Kannada or Hindi can start with an English word such as "OPD".
 _LATIN_LETTERS_NEEDED = 12
+_WORDS_TO_SWITCH = 6
+_LANGUAGE_NAME = re.compile(
+    r"english|hindi|kannada|ಇಂಗ್ಲಿಷ್|ಇಂಗ್ಲೀಷ್|ಹಿಂದಿ|ಕನ್ನಡ|अंग्रेज़ी|अंग्रेजी|इंग्लिश|हिंदी|हिन्दी|कन्नड़", re.I
+)
+# Replies in Kannada or Hindi can start with English words such as "Local Tours company".
+_LABEL = re.compile(r"^\s*\[[^\]]*\]\s*")
+_SENTENCE_END = re.compile(r"[.?!]\s*$")
+_LATIN_LETTERS_WITHOUT_END = 80
 
 
 def language_of(text: str, *, complete: bool = True) -> Language | None:
@@ -71,22 +74,51 @@ def language_of(text: str, *, complete: bool = True) -> Language | None:
 
 
 class LanguageFollower(FrameProcessor):
-    """Sits after speech recognition and notes which language the other person is speaking."""
+    """Sits after speech recognition and notes which language the other person is speaking.
+
+    One misheard phrase must not change the language of the whole conversation, so after the
+    first words it takes a longer sentence, or two in a row, to switch.
+    """
 
     def __init__(self, language: Language):
         super().__init__()
         self.language = language
+        self._settled = False
+        self._maybe: Language | None = None
+        # Set by the call: whether to ignore other languages, and how to remove echoes.
+        self.locked: Callable[[], bool] = lambda: False
+        self.clean: Callable[[str], str] = lambda text: text
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
-        # One word such as "OK" or "hello" does not show which language someone is using.
-        if (
-            isinstance(frame, TranscriptionFrame)
-            and str(frame.language) in SUPPORTED
-            and len(frame.text.split()) > 1
-        ):
-            self.language = str(frame.language)
+        if isinstance(frame, TranscriptionFrame):
+            frame.text = self.clean(frame.text)
+            spoken = str(frame.language)
+            if not frame.text:
+                return
+            if self.locked() and self._settled and spoken != self.language:
+                return  # Someone else in the room, while this person is on hold.
+            if spoken in SUPPORTED:
+                self._hear(spoken, frame.text)
         await self.push_frame(frame, direction)
+
+    def _hear(self, language: Language, text: str) -> None:
+        words = len(text.split())
+        # One word such as "OK" or "hello" does not show which language someone is using.
+        if words < 2:
+            return
+        if language == self.language:
+            self._maybe = None
+        elif (
+            not self._settled
+            or words >= _WORDS_TO_SWITCH
+            or language == self._maybe
+            or _LANGUAGE_NAME.search(text)
+        ):
+            self.language, self._maybe = language, None
+        else:
+            self._maybe = language
+        self._settled = True
 
 
 class VoiceFollower(FrameProcessor):
@@ -101,24 +133,50 @@ class VoiceFollower(FrameProcessor):
         self._settings = settings
         self._reply = ""
         self._decided = False
+        self._waiting: list[LLMTextFrame] = []  # Until the language of the reply is clear.
         self.language = language
 
     @property
-    def reply_has_words(self) -> bool:
-        return bool(self._reply.strip())
+    def words_in_reply(self) -> int:
+        return len(self._reply.split())
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
         if isinstance(frame, LLMFullResponseStartFrame):
-            self._reply, self._decided = "", False
+            self._reply, self._decided, self._waiting = "", False, []
         elif isinstance(frame, LLMTextFrame) and not self._decided:
             self._reply += frame.text
-            await self._follow(language_of(self._reply, complete=False))
+            self._waiting.append(frame)
+            if self._reply.lstrip().startswith("["):
+                if "]" not in self._reply:
+                    return
+                # The model sometimes copies a label such as "[Update]", which is not speech.
+                self._reply = _LABEL.sub("", self._reply)
+                self._waiting = [LLMTextFrame(self._reply)] if self._reply else []
+            await self._follow(self._language_so_far())
+            if self._decided:
+                await self._release(direction)
+            return
         elif isinstance(frame, LLMFullResponseEndFrame) and not self._decided:
             await self._follow(language_of(self._reply))
+            await self._release(direction)
+        elif isinstance(frame, InterruptionFrame):
+            self._waiting = []
         elif isinstance(frame, TTSSpeakFrame):
             await self._follow(language_of(frame.text))
         await self.push_frame(frame, direction)
+
+    def _language_so_far(self) -> Language | None:
+        language = language_of(self._reply, complete=False)
+        if language != "en-IN" or self.language == "en-IN":
+            return language
+        whole = _SENTENCE_END.search(self._reply) or len(self._reply) > _LATIN_LETTERS_WITHOUT_END
+        return language if whole else None
+
+    async def _release(self, direction: FrameDirection) -> None:
+        waiting, self._waiting = self._waiting, []
+        for frame in waiting:
+            await self.push_frame(frame, direction)
 
     async def _follow(self, language: Language | None) -> None:
         if language is None:

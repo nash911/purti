@@ -5,7 +5,16 @@ import asyncio
 from ..state import Call
 from .registry import Result, Tool
 
-NOTE_KINDS = ["fact", "preference", "question_answer", "task", "relationship", "health", "other"]
+NOTE_KINDS = [
+    "name",
+    "fact",
+    "preference",
+    "question_answer",
+    "task",
+    "relationship",
+    "health",
+    "other",
+]
 
 
 def memory_tools(call: Call) -> list[Tool]:
@@ -20,6 +29,9 @@ def memory_tools(call: Call) -> list[Tool]:
                 "error": "Not saved. Health details need permission first. Ask in one sentence "
                 "if you may remember this, and say they can ask you to forget it any time."
             }
+        if kind == "name":
+            await store.update("elders", {"id": call.elder_id}, {"full_name": content[:80]})
+            return {"saved": True, "advice": "Use this name from now on, and go on helping."}
         note = {**elder, "kind": kind, "content": content, "source_call_id": call.id}
         await store.insert("memory_notes", note)
         call.record("memory_written", "agent", payload={"kind": kind})
@@ -35,13 +47,24 @@ def memory_tools(call: Call) -> list[Tool]:
             "earlier_calls": [
                 {"date": str(row.get("started_at"))[:10], "summary": row["summary"]}
                 for row in calls.rows
-                if row.get("summary")
+                if row.get("summary") and row.get("channel") != "outbound_third_party"
+            ],
+            "phone_calls_you_made": [
+                {
+                    "date": str(row.get("started_at"))[:10],
+                    "to": row.get("outbound_target_label"),
+                    "outcome": row["summary"],
+                }
+                for row in calls.rows
+                if row.get("summary") and row.get("channel") == "outbound_third_party"
             ],
         }
 
     async def forget_everything() -> Result:
         call.forget = True
         call.transcript.clear()
+        call.journal.clear()
+        call.tasks = ""
         await call.finish_saving()
         calls = await store.fetch("calls", elder)
         for row in calls.rows:
@@ -63,7 +86,8 @@ def memory_tools(call: Call) -> list[Tool]:
         Tool(
             name="remember",
             description="Save something useful for later calls, such as a name, a preference, or "
-            "something they are waiting for. Anything about health, medicine or doctors is kind "
+            "something they are waiting for. If they tell you their name or correct it, save "
+            "only the name, as kind name. Anything about health, medicine or doctors is kind "
             "health, and needs the elder's permission first.",
             run=remember,
             parameters={
@@ -79,7 +103,8 @@ def memory_tools(call: Call) -> list[Tool]:
         ),
         Tool(
             name="look_back",
-            description="Look through everything remembered from earlier calls, when the elder "
+            description="Look through everything remembered from earlier calls, including the "
+            "phone calls you made for them, when the elder "
             "refers to something you do not see in what you already know.",
             run=look_back,
             private=True,
