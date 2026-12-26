@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -8,10 +9,12 @@ from pydantic import SecretStr
 from purti_shared.config import Settings
 from purti_shared.db import ResilientStore
 from purti_shared.documents import Explanation
+from worker import session
 from worker.agent import with_reminder
+from worker.language import TIME_IS_UP
 from worker.memory import load_context, save_takeaways, visitor_elder
 from worker.outbound import Errand, OutboundCalls
-from worker.session import elder_prompt, elder_toolbox, reminder
+from worker.session import elder_prompt, elder_toolbox, outbound_prompt, outbound_reminder, reminder
 from worker.state import Call
 from worker.tools.registry import MAX_TOOL_USES_PER_TURN
 
@@ -47,17 +50,7 @@ async def rows(call, table):
     return (await call.store.fetch(table)).rows
 
 
-CALL = {"who": "City Hospital", "question": "OPD hours?", "speak": "kn-IN", "elder_agreed": True}
-
-
-async def test_a_phone_call_needs_a_question_and_an_answer_first(call, settings, outbound):
-    outbound._dial = lambda _: pytest.fail("dialled without permission")
-    toolbox = elder_toolbox(call, settings, outbound)
-    say(call, "elder", "Call the hospital")
-    assert "error" in await toolbox.execute("make_phone_call", CALL)
-    say(call, "agent", "I can call them.")
-    say(call, "elder", "Mm")
-    assert "error" in await toolbox.execute("make_phone_call", CALL)
+CALL = {"who": "City Hospital", "goal": "OPD hours?", "speak": "kn-IN"}
 
 
 async def test_a_phone_call_reports_back(call, settings, outbound):
@@ -72,8 +65,6 @@ async def test_a_phone_call_reports_back(call, settings, outbound):
     outbound._dial, call.notify = dial, notify
     toolbox = elder_toolbox(call, settings, outbound)
     say(call, "elder", "Call the hospital")
-    say(call, "agent", "Shall I call them now?")
-    say(call, "elder", "Yes")
     assert (await toolbox.execute("make_phone_call", CALL))["status"] == "ringing"
     assert "error" in await toolbox.execute("make_phone_call", CALL)  # One at a time.
 
@@ -242,6 +233,40 @@ def test_reading_english_aloud_does_not_change_the_reply_language(call):
     assert "reply in Kannada" in reminder(call)
     call.indian_language = None
     assert reminder(call).startswith("Reply in English.")
+
+
+def test_errands_follow_up_but_do_not_go_on_forever(call):
+    say(call, "third_party", "We are closed today.")
+    assert "way forward" in outbound_reminder(call)
+    for _ in range(5):
+        say(call, "third_party", "I do not know.")
+    assert "Use finish_call now" in outbound_reminder(call)
+
+
+def test_errand_prompt_carries_the_goal_and_background():
+    prompt = outbound_prompt(Errand("Demo Clinic", "See a doctor", "hi-IN", "Closed on Friday"))
+    assert all(text in prompt for text in ("Demo Clinic", "See a doctor", "Closed on Friday"))
+
+
+async def test_long_calls_end_politely(call, monkeypatch):
+    monkeypatch.setattr(session, "_WRAP_UP_SECONDS", 0.02)
+    monkeypatch.setattr(session, "_GOODBYE_SECONDS", 0.01)
+    happened = []
+
+    async def notify(text):
+        happened.append(text)
+
+    class Worker:
+        async def queue_frame(self, frame):
+            happened.append(frame.text)
+
+        async def stop_when_done(self):
+            happened.append("ended")
+
+    call.notify = notify
+    await session._end_on_time(call, SimpleNamespace(worker=Worker()), 0)
+    assert "about a minute" in happened[0]
+    assert happened[1:] == [TIME_IS_UP[call.language], "ended"]
 
 
 def test_reminder_goes_to_the_last_user_message_only():

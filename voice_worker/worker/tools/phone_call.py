@@ -8,35 +8,35 @@ from .registry import Result, Tool
 
 
 def phone_call_tool(call: Call, outbound: OutboundCalls) -> Tool:
-    async def make_phone_call(
-        who: str, question: str, speak: str, elder_agreed: bool = False
-    ) -> Result:
-        if not (elder_agreed and call.agreed_to_last_question()):
-            return {"error": "Not called yet. First ask the elder if you should call them now."}
-        return await outbound.start(call, Errand(who=who, question=question, language=speak))
+    async def make_phone_call(who: str, goal: str, speak: str, background: str = "") -> Result:
+        return await outbound.start(
+            call, Errand(who=who, goal=goal, language=speak, background=background)
+        )
 
     return Tool(
         name="make_phone_call",
-        description="Phone a hospital, shop, office or helpline to ask something for the elder, "
-        "when it is not online or needs confirming. You do not need a phone number: the system "
-        "looks after that. Ask the elder first, and only call after they say yes.",
+        description="Phone a hospital, shop, office or helpline to get something done or find "
+        "something out for the elder. You do not need a phone number: the system looks after "
+        "that. If the elder asked for the call, use this straight away. If it is your own idea, "
+        "ask them first.",
         run=make_phone_call,
         parameters={
             "who": {"type": "string", "description": "Who to call, e.g. City Hospital reception"},
-            "question": {
+            "goal": {
                 "type": "string",
-                "description": "What the elder wants to know, in their words. Add no dates, names "
-                "or details that they did not mention.",
+                "description": "What the elder wants to find out, and what they are trying to do "
+                "if they said so. Add no dates, names or details that they did not mention.",
             },
             "speak": {
                 "type": "string",
                 "enum": list(LANGUAGE_NAMES),
                 "description": "The language they are most likely to speak there",
             },
-            "elder_agreed": {
-                "type": "boolean",
-                "description": "Whether they said yes when you asked if you should call",
+            "background": {
+                "type": "string",
+                "description": "Anything already known that helps the call, such as what an "
+                "earlier call found out. Include health details only if the call needs them.",
             },
         },
-        optional=("elder_agreed",),
+        optional=("background",),
     )

@@ -12,6 +12,7 @@ from uuid import uuid4
 import httpx
 
 from purti_shared.config import Settings
+from purti_shared.documents import LANGUAGE_NAMES
 from purti_shared.models import Language
 
 from .state import Call
@@ -32,8 +33,18 @@ _REFUSALS = {
 @dataclass(frozen=True)
 class Errand:
     who: str
-    question: str
+    goal: str
     language: Language
+    background: str = ""
+
+
+def call_ended(who: str, outcome: str) -> str:
+    return (
+        f"Your phone call to {who} has ended. Outcome: {outcome}\n"
+        "If the elder still cannot do what they wanted because something was not asked, phone "
+        "again now with that as the goal, without asking for permission. Otherwise tell them the "
+        "result and what they can do next. Never guess what the call did not find out."
+    )
 
 
 @dataclass
@@ -101,8 +112,8 @@ class OutboundCalls:
         task.add_done_callback(self._tasks.discard)
         return {
             "status": "ringing",
-            "advice": "Tell the elder you are calling now and will tell them what you hear. You "
-            "do not have the answer yet.",
+            "advice": f"Tell the elder in {LANGUAGE_NAMES[parent.language]}, in one short "
+            "sentence, that you are calling now. You do not have the answer yet.",
         }
 
     def end_all_for(self, parent: Call) -> None:
@@ -141,7 +152,7 @@ class OutboundCalls:
             return
         parent.record("outbound_result", "agent", outcome, payload={"to": who})
         if parent.notify:
-            await parent.notify(f"Your phone call to {who} has ended. Outcome: {outcome}")
+            await parent.notify(call_ended(who, outcome))
 
     async def _is_answered(self, outbound: OutboundCall) -> bool:
         deadline = asyncio.get_running_loop().time() + ANSWER_SECONDS

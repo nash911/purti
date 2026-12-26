@@ -63,7 +63,7 @@ class Settings(BaseSettings):
 
     # Limits what one abusive visitor can cost.
     max_concurrent_calls: int = Field(default=20, ge=1)
-    max_call_seconds: int = Field(default=15 * 60, ge=60)
+    max_call_seconds: int = Field(default=30 * 60, ge=120)
 
     # Seniors pause mid-sentence, so wait this long before ending their turn.
     end_of_turn_silence_ms: int = Field(default=2500, ge=500, le=5000)

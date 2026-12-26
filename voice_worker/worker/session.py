@@ -27,9 +27,9 @@ from purti_shared.llm import chat
 from purti_shared.models import EventType, Speaker
 
 from .agent import LiteLLMService
-from .language import GREETINGS, ONE_MOMENT, THANK_YOU_GOODBYE
+from .language import GREETINGS, ONE_MOMENT, THANK_YOU_GOODBYE, TIME_IS_UP
 from .memory import load_context, save_takeaways, write_greeting
-from .outbound import OutboundCall, OutboundCalls
+from .outbound import Errand, OutboundCall, OutboundCalls
 from .pipeline import AudioFormat, CallPipeline, build_pipeline
 from .state import Call
 from .tools.documents import explain_document_tool
@@ -50,6 +50,11 @@ _QUIET_SECONDS = 0.5
 _LONGEST_WAIT_FOR_QUIET = 30
 # People answering a business call reply faster than an elder who is thinking.
 _THIRD_PARTY_SILENCE_MS = 1000
+# After this many answers, an errand should be wrapping up.
+_ENOUGH_ANSWERS = 6
+# Purti says that time is running out, then says goodbye, before the line is cut.
+_WRAP_UP_SECONDS = 90
+_GOODBYE_SECONDS = 25
 
 
 @dataclass(frozen=True)
@@ -80,7 +85,11 @@ async def run_elder_call(
     toolbox = elder_toolbox(call, settings, outbound)
     greeting = asyncio.create_task(write_greeting(settings, known, call.language))
 
+    clock: asyncio.Task | None = None
+
     async def greet(parts: CallPipeline) -> None:
+        nonlocal clock
+        clock = asyncio.create_task(_end_on_time(call, parts, settings.max_call_seconds))
         text = await greeting or GREETINGS[call.language]
         await parts.worker.queue_frame(TTSSpeakFrame(text))
 
@@ -97,8 +106,26 @@ async def run_elder_call(
         )
     finally:
         greeting.cancel()
+        if clock:
+            clock.cancel()
         outbound.end_all_for(call)
     await save_takeaways(call, settings, known)
+
+
+async def _end_on_time(call: Call, parts: CallPipeline, seconds: int) -> None:
+    """Close a very long call politely, instead of cutting it off in the middle of a sentence."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + seconds
+    await asyncio.sleep(max(0, seconds - _WRAP_UP_SECONDS))
+    if call.notify:
+        await call.notify(
+            "This call must end in about a minute. Tell the elder in one short sentence, and "
+            "say that they can call again. Do not start anything new."
+        )
+    # Giving the news waits for a pause, so count from the clock and not from here.
+    await asyncio.sleep(max(0, end - _GOODBYE_SECONDS - loop.time()))
+    await parts.worker.queue_frame(TTSSpeakFrame(TIME_IS_UP[call.language]))
+    await parts.worker.stop_when_done()
 
 
 def elder_toolbox(call: Call, settings: Settings, outbound: OutboundCalls) -> Toolbox:
@@ -162,9 +189,7 @@ async def run_outbound_call(
     )
     outbound.answered.set()
     call.record("outbound_connected", "system", errand.who)
-    prompt = OUTBOUND_PROMPT.format(
-        who=errand.who, question=errand.question, language=LANGUAGE_NAMES[errand.language]
-    )
+    prompt = outbound_prompt(errand)
     watcher: asyncio.Task | None = None
 
     async def speak_first(parts: CallPipeline) -> None:
@@ -180,7 +205,7 @@ async def run_outbound_call(
             audio,
             settings,
             Toolbox(call, _outbound_tools(outbound, call, transport)),
-            llm or LiteLLMService(settings, prompt),
+            llm or LiteLLMService(settings, prompt, lambda: outbound_reminder(call)),
             THIRD_PARTY,
             speak_first,
             silence_ms=_THIRD_PARTY_SILENCE_MS,
@@ -190,6 +215,28 @@ async def run_outbound_call(
             watcher.cancel()
         if not outbound.outcome.done():
             outbound.finish(await _outcome_from_transcript(call, outbound, settings))
+
+
+def outbound_prompt(errand: Errand) -> str:
+    return OUTBOUND_PROMPT.format(
+        who=errand.who,
+        goal=errand.goal,
+        background=errand.background or "None",
+        language=LANGUAGE_NAMES[errand.language],
+        today=f"{datetime.now(_INDIA):%A, %d %B %Y}",
+    )
+
+
+def outbound_reminder(call: Call) -> str:
+    """Keeps an errand between two mistakes: hanging up too early, and pestering a busy person."""
+    answers = sum(line["role"] == "third_party" for line in call.transcript)
+    if answers >= _ENOUGH_ANSWERS:
+        return "You have taken enough of their time. Use finish_call now with what you have."
+    return (
+        "If this is a wrong number, or they have twice said they do not know, use finish_call. "
+        "If their answer leaves the elder stuck, ask for the most useful way forward. If the "
+        "elder could act on what you know, use finish_call. Ask only one short question."
+    )
 
 
 async def _hang_up_when_asked(outbound: OutboundCall, parts: CallPipeline) -> None:
@@ -212,13 +259,15 @@ def _outbound_tools(outbound: OutboundCall, call: Call, transport: BaseTransport
     return [
         Tool(
             name="finish_call",
-            description="End this phone call once you have the answer, or they cannot help.",
+            description="End this phone call, once the elder could act on what you have learned or "
+            "you have tried every sensible way forward.",
             run=finish_call,
             parameters={
                 "outcome": {
                     "type": "string",
                     "description": "What they said, in English, with every time, date, price, "
-                    "condition and anything the elder should bring. If you got no answer, say why.",
+                    "condition and anything the elder should bring, and what the elder can do "
+                    "next. If something is still unknown, say what you asked and why.",
                 }
             },
             ends_call=True,
@@ -238,9 +287,9 @@ async def _outcome_from_transcript(call: Call, outbound: OutboundCall, settings:
         return "Someone picked up, but the call ended before they said anything."
     conversation = "\n".join(f"{line['role']}: {line['text']}" for line in call.transcript)
     prompt = (
-        f"This phone call ended early. The question was: {outbound.errand.question}\n"
+        f"This phone call ended early. The elder wanted: {outbound.errand.goal}\n"
         "In one or two English sentences, say what the third party answered. Use only what they "
-        "said. If they did not answer the question, say so."
+        "said. If they did not answer, say so."
     )
     messages = [{"role": "system", "content": prompt}, {"role": "user", "content": conversation}]
     fast = settings.model_copy(update={"litellm_model": settings.litellm_structured_model})

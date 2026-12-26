@@ -33,7 +33,7 @@ Browser and phone calls run through the same pipeline: caller → Saaras → Sar
 **There is no list of supported tasks.** The agent gets principles (`voice_worker/worker/prompts/`) and a few general tools (`voice_worker/worker/tools/`) that it combines as needed. Some rules are enforced in code, not left to the model:
 
 - **It cannot choose whom to dial.** Its phone tool takes no number, and the api only calls `WOZ_THIRD_PARTY_NUMBER`: a person who plays the clinic, shop or helpline in the demo. This works from 12 noon to midnight, Indian time.
-- **It asks first.** Phone calls and saving health details are refused unless Purti has asked a question and the caller has answered.
+- **It asks before remembering health details.** Saving them is refused unless Purti has asked a question and the caller has answered.
 - **Memories stay private.** Each browser gets its own copy of the demo persona, and callers with a hidden number are never remembered. "Forget me" deletes everything saved, including past transcripts.
 
 Purti's phone calls and the caller's own call share one process, so run a single `voice-worker` instance.

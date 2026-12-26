@@ -37,6 +37,12 @@ THANK_YOU_GOODBYE: dict[Language, str] = {
     "en-IN": "Thank you very much. Goodbye.",
 }
 
+TIME_IS_UP: dict[Language, str] = {
+    "kn-IN": "ಈ ಕರೆಯ ಸಮಯ ಮುಗಿಯಿತು. ದಯವಿಟ್ಟು ಮತ್ತೆ ಕರೆ ಮಾಡಿ. ನಮಸ್ಕಾರ.",
+    "hi-IN": "इस कॉल का समय पूरा हो गया है। कृपया फिर से कॉल कीजिए। नमस्ते।",
+    "en-IN": "Our time on this call is up. Please call me again. Goodbye.",
+}
+
 _KANNADA = re.compile(r"[\u0C80-\u0CFF]")
 _DEVANAGARI = re.compile(r"[\u0900-\u0963\u0966-\u097F]")  # Without the shared danda marks.
 _LATIN = re.compile(r"[A-Za-z]")
