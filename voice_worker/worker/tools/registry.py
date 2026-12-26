@@ -10,6 +10,8 @@ from typing import Any
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 
+from purti_shared.models import Language
+
 from ..state import Call
 
 logger = logging.getLogger(__name__)
@@ -30,6 +32,8 @@ class Tool:
     slow: bool = False  # Purti says "one moment" first.
     private: bool = False  # Leaves the details out of the log and the live panel.
     ends_call: bool = False
+    # Spoken when the tool succeeds, instead of letting the agent reply.
+    then_say: dict[Language, str] | None = None
 
 
 class Toolbox:

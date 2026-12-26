@@ -1,3 +1,4 @@
+import asyncio
 import json
 from types import SimpleNamespace
 from uuid import uuid4
@@ -11,12 +12,19 @@ from purti_shared.db import ResilientStore
 from purti_shared.documents import Explanation
 from worker import session
 from worker.agent import with_reminder
-from worker.language import TIME_IS_UP
+from worker.language import STILL_CHECKING, TIME_IS_UP
 from worker.memory import load_context, save_takeaways, visitor_elder
 from worker.outbound import Errand, OutboundCalls
-from worker.session import elder_prompt, elder_toolbox, outbound_prompt, outbound_reminder, reminder
+from worker.session import (
+    _outbound_tools,
+    elder_prompt,
+    elder_toolbox,
+    outbound_prompt,
+    outbound_reminder,
+    reminder,
+)
 from worker.state import Call
-from worker.tools.registry import MAX_TOOL_USES_PER_TURN
+from worker.tools.registry import MAX_TOOL_USES_PER_TURN, Toolbox
 
 ELDER = "00000000-0000-0000-0000-000000000001"
 
@@ -77,6 +85,91 @@ async def test_a_phone_call_reports_back(call, settings, outbound):
     assert outbound.get(running.id) is None
     leg = (await call.store.fetch("calls", {"id": running.id})).rows[0]
     assert (leg["parent_call_id"], leg["outbound_target_label"]) == (call.id, "City Hospital")
+
+
+@pytest.fixture
+async def errand(call, outbound):
+    """An errand that has been answered. `heard` is the news each side has been given."""
+
+    async def dial(_):
+        return "+00", None
+
+    outbound._dial = dial
+    line = Call(id=str(uuid4()), session_id="s", language="en-IN", store=call.store)
+    heard = SimpleNamespace(elder=[], place=[], said=[])
+    for person, news in ((call, heard.elder), (line, heard.place)):
+
+        async def notify(text, news=news):
+            news.append(text)
+
+        person.notify = notify
+
+    async def say(phrases):
+        heard.said.append(phrases["en-IN"])
+
+    line.say = say
+    await outbound.start(call, Errand("Demo Clinic", "Book a visit", "en-IN"))
+    [running] = outbound._calls.values()
+    yield SimpleNamespace(running=running, line=line, heard=heard)
+    outbound.end_all_for(call)
+
+
+async def test_the_place_holds_while_the_elder_decides(call, outbound, errand):
+    assert "error" in await outbound.tell(call, "Hello")  # Nobody has picked up yet.
+    errand.running.line = errand.line
+    errand.running.answered.set()
+    assert outbound.ask_elder(errand.running, "10 or 4?")["status"] == "asking"
+    assert "error" in outbound.ask_elder(errand.running, "10 or 4?")  # One at a time.
+    await asyncio.sleep(0.01)
+    assert "10 or 4?" in errand.heard.elder[0]
+    assert errand.running.on_hold
+
+    assert (await outbound.tell(call, "At 4"))["status"] == "passed on"
+    await asyncio.sleep(0.01)
+    [news] = errand.heard.place
+    assert "The elder says: At 4" in news and "in English" in news
+    assert not errand.running.on_hold
+
+    outbound.ask_elder(errand.running, "Which doctor?")
+    outbound.ask_elder(errand.running, "Which branch?")
+    errand.running.stop_waiting()
+    outbound.ask_elder(errand.running, "Which branch?")
+    errand.running.stop_waiting()
+    assert "enough" in outbound.ask_elder(errand.running, "Anything else?")["error"]
+
+    errand.running.finish("Booked for 4.")
+    assert "error" in await outbound.tell(call, "Thanks")
+
+
+async def test_the_elder_is_only_asked_when_needed(call, outbound, errand):
+    tools = Toolbox(errand.line, _outbound_tools(errand.running, outbound, errand.line, None))
+    question = {"question": "Shall I book it?"}
+    known = {"reason": "confirm_what_they_already_asked_for"}
+    assert "go ahead" in (await tools.execute("ask_elder", known | question))["error"]
+    assert not errand.running.on_hold
+    choice = {"reason": "choose_an_option"}
+    assert (await tools.execute("ask_elder", choice | question))["status"] == "asking"
+
+
+async def test_the_elder_agent_knows_when_nobody_asked_the_elder(call, outbound, errand):
+    errand.running.answered.set()
+    errand.running.finish("They agreed to pay 500.")
+    await asyncio.sleep(0.05)
+    assert "was not asked" in errand.heard.elder[0]
+
+
+async def test_nobody_is_kept_on_hold_forever(call, outbound, errand, monkeypatch):
+    monkeypatch.setattr("worker.outbound._REASSURE_SECONDS", 0.01)
+    monkeypatch.setattr("worker.outbound._HOLD_SECONDS", 0.04)
+    errand.running.line = errand.line
+    errand.running.answered.set()
+    outbound.ask_elder(errand.running, "10 or 4?")
+    await asyncio.sleep(0.2)
+    assert errand.heard.said == [STILL_CHECKING["en-IN"]] * 3
+    assert "has not answered yet" in errand.heard.place[0]
+    assert "not answering" in outbound.ask_elder(errand.running, "10 or 4?")["error"]
+    # A late answer still gets through.
+    assert (await outbound.tell(call, "At 4"))["status"] == "passed on"
 
 
 async def test_hanging_up_ends_the_errand(call, outbound):
@@ -238,7 +331,8 @@ def test_reading_english_aloud_does_not_change_the_reply_language(call):
 def test_errands_follow_up_but_do_not_go_on_forever(call):
     say(call, "third_party", "We are closed today.")
     assert "way forward" in outbound_reminder(call)
-    for _ in range(5):
+    assert "waiting for the elder" in outbound_reminder(call, on_hold=True)
+    for _ in range(7):
         say(call, "third_party", "I do not know.")
     assert "Use finish_call now" in outbound_reminder(call)
 

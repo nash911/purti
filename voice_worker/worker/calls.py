@@ -112,7 +112,7 @@ async def phone_call(websocket: WebSocket, call_id: UUID) -> None:
         outbound: OutboundCalls = websocket.app.state.outbound
         if parameters.get("kind") == "third_party":
             if errand := outbound.get(str(call_id)):
-                await run_outbound_call(errand, transport, PHONE_AUDIO, settings)
+                await run_outbound_call(errand, outbound, transport, PHONE_AUDIO, settings)
             else:  # The elder hung up while it was ringing.
                 await _close(websocket, _REJECTED)
             return

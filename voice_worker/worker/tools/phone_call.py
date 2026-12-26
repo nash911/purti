@@ -7,13 +7,29 @@ from ..state import Call
 from .registry import Result, Tool
 
 
-def phone_call_tool(call: Call, outbound: OutboundCalls) -> Tool:
+def phone_call_tools(call: Call, outbound: OutboundCalls) -> list[Tool]:
     async def make_phone_call(who: str, goal: str, speak: str, background: str = "") -> Result:
         return await outbound.start(
             call, Errand(who=who, goal=goal, language=speak, background=background)
         )
 
-    return Tool(
+    async def tell_phone_call(message: str) -> Result:
+        return await outbound.tell(call, message)
+
+    tell = Tool(
+        name="tell_phone_call",
+        description="Pass something to the place you are on the phone with right now: the elder's "
+        "answer to their question, or anything the elder wants to add or ask.",
+        run=tell_phone_call,
+        parameters={
+            "message": {
+                "type": "string",
+                "description": "What the elder decided or wants to know, complete and in English. "
+                "Only what they said.",
+            }
+        },
+    )
+    make = Tool(
         name="make_phone_call",
         description="Phone a hospital, shop, office or helpline to get something done or find "
         "something out for the elder. You do not need a phone number: the system looks after "
@@ -40,3 +56,4 @@ def phone_call_tool(call: Call, outbound: OutboundCalls) -> Tool:
         },
         optional=("background",),
     )
+    return [make, tell]

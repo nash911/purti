@@ -36,7 +36,7 @@ Browser and phone calls run through the same pipeline: caller → Saaras → Sar
 - **It asks before remembering health details.** Saving them is refused unless Purti has asked a question and the caller has answered.
 - **Memories stay private.** Each browser gets its own copy of the demo persona, and callers with a hidden number are never remembered. "Forget me" deletes everything saved, including past transcripts.
 
-Purti's phone calls and the caller's own call share one process, so run a single `voice-worker` instance.
+While Purti is on the phone with a clinic or shop, it can put them on hold, ask the caller to choose, for example between two appointment times, and carry on with the same call. To make that possible, both calls share one process, so run a single `voice-worker` instance.
 
 **If the database goes down,** calls carry on. Recent data is read from memory, and writes are queued and replayed once it is back.
 

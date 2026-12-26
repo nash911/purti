@@ -37,6 +37,16 @@ THANK_YOU_GOODBYE: dict[Language, str] = {
     "en-IN": "Thank you very much. Goodbye.",
 }
 
+PLEASE_HOLD: dict[Language, str] = {
+    "kn-IN": "ಒಂದು ನಿಮಿಷ ಲೈನ್‌ನಲ್ಲಿ ಇರಿ, ಅವರನ್ನು ಕೇಳಿ ಹೇಳುತ್ತೇನೆ.",
+    "hi-IN": "एक मिनट लाइन पर रहिए, मैं उनसे पूछकर बताती हूँ।",
+    "en-IN": "Please hold for a moment, I will just check with them.",
+}
+STILL_CHECKING: dict[Language, str] = {
+    "kn-IN": "ದಯವಿಟ್ಟು ಇನ್ನೊಂದು ಕ್ಷಣ ಇರಿ, ಕೇಳುತ್ತಿದ್ದೇನೆ.",
+    "hi-IN": "बस एक पल और रुकिए, मैं पूछ रही हूँ।",
+    "en-IN": "Just a moment more please, I am still checking.",
+}
 TIME_IS_UP: dict[Language, str] = {
     "kn-IN": "ಈ ಕರೆಯ ಸಮಯ ಮುಗಿಯಿತು. ದಯವಿಟ್ಟು ಮತ್ತೆ ಕರೆ ಮಾಡಿ. ನಮಸ್ಕಾರ.",
     "hi-IN": "इस कॉल का समय पूरा हो गया है। कृपया फिर से कॉल कीजिए। नमस्ते।",

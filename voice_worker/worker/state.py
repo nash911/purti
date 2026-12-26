@@ -24,6 +24,8 @@ class Call:
     forget: bool = False  # The elder asked Purti to forget, so save nothing from this call.
     # Gives the agent news that nobody on the call said. Set once the call is running.
     notify: Callable[[str], Awaitable[None]] | None = None
+    # Speaks a fixed sentence, given in every language. Set once the call is running.
+    say: Callable[[dict[Language, str]], Awaitable[None]] | None = None
     _saves: set[asyncio.Task] = field(default_factory=set)
 
     def heard(self, language: Language) -> None:
