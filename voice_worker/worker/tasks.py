@@ -78,11 +78,10 @@ def _as_text(tasks: list[_Task]) -> str:
     if not any(task.status in _OPEN for task in tasks):
         return ""
     lines = []
-    for number, task in enumerate(tasks, start=1):
-        line = f"{number}. {task.wanted} ({task.status.replace('_', ' ')})"
-        if task.status in _OPEN:
-            line += f". Details: {task.details}"
-            line += f". Only after: {task.only_after}" if task.only_after.strip() else ""
-            line += f". Next step: {task.next_step}"
-        lines.append(line)
+    for number, task in enumerate((t for t in tasks if t.status in _OPEN), start=1):
+        line = f"{number}. {task.wanted} ({task.status.replace('_', ' ')}). Details: {task.details}"
+        line += f". Only after: {task.only_after}" if task.only_after.strip() else ""
+        lines.append(f"{line}. Next step: {task.next_step}")
+    if closed := [task.wanted for task in tasks if task.status not in _OPEN]:
+        lines.append(f"Closed, so do not bring up again yourself: {'; '.join(closed)}")
     return "\n".join(lines)

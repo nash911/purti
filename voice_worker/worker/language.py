@@ -43,6 +43,11 @@ STILL_CHECKING: dict[Language, str] = {
     "hi-IN": "बस एक पल और रुकिए, मैं पूछ रही हूँ।",
     "en-IN": "Just a moment more please, I am still checking.",
 }
+ARE_YOU_THERE: dict[Language, str] = {
+    "kn-IN": "ಹಲೋ, ನನ್ನ ಮಾತು ಕೇಳಿಸುತ್ತಿದೆಯಾ?",
+    "hi-IN": "हैलो, क्या आपको मेरी आवाज़ आ रही है?",
+    "en-IN": "Hello, can you hear me?",
+}
 TIME_IS_UP: dict[Language, str] = {
     "kn-IN": "ಈ ಕರೆಯ ಸಮಯ ಮುಗಿಯಿತು. ದಯವಿಟ್ಟು ಮತ್ತೆ ಕರೆ ಮಾಡಿ. ನಮಸ್ಕಾರ.",
     "hi-IN": "इस कॉल का समय पूरा हो गया है। कृपया फिर से कॉल कीजिए। नमस्ते।",
@@ -101,6 +106,10 @@ class LanguageFollower(FrameProcessor):
             if spoken in SUPPORTED:
                 self._hear(spoken, frame.text)
         await self.push_frame(frame, direction)
+
+    def follow(self, language: Language) -> None:
+        """The agent has understood which language they want, even if they said it in another."""
+        self.language, self._settled, self._maybe = language, True, None
 
     def _hear(self, language: Language, text: str) -> None:
         words = len(text.split())

@@ -14,6 +14,7 @@ from purti_shared.db import ResilientStore
 from purti_shared.documents import Explanation
 from worker import session
 from worker.agent import with_reminder
+from worker.checks import CallCheck, Fact, Page, _Pages
 from worker.language import STILL_CHECKING, TIME_IS_UP
 from worker.memory import load_context, save_takeaways, visitor_elder
 from worker.outbound import Errand, OutboundCalls, same_place
@@ -30,6 +31,7 @@ from worker.state import Call
 from worker.tasks import update_tasks
 from worker.tools.registry import MAX_TOOL_USES_PER_TURN, Toolbox
 
+SETTINGS = Settings()
 ELDER = "00000000-0000-0000-0000-000000000001"
 
 
@@ -54,6 +56,11 @@ def outbound(settings, monkeypatch):
         pass
 
     monkeypatch.setattr("worker.outbound.update_tasks", update_tasks)
+
+    async def check_call(*_):
+        return None
+
+    monkeypatch.setattr("worker.session.check_call", check_call)
     monkeypatch.setattr("worker.outbound._REDIAL_SECONDS", 0)
     return OutboundCalls(settings)
 
@@ -67,7 +74,13 @@ async def rows(call, table):
     return (await call.store.fetch(table)).rows
 
 
-CALL = {"who": "City Hospital", "goal": "OPD hours?", "speak": "kn-IN", "call_back": False}
+CALL = {
+    "who": "City Hospital",
+    "place_choice": "elder_asked_for_it",
+    "goal": "OPD hours?",
+    "speak": "kn-IN",
+    "call_back": False,
+}
 
 
 async def test_a_phone_call_reports_back(call, settings, outbound):
@@ -211,10 +224,11 @@ async def test_the_outcome_is_known_before_the_news_is_delivered(call, outbound,
 
 async def test_a_place_is_not_phoned_again_with_nothing_new(call, outbound, errand):
     pick_up(errand)
+    errand.line.transcript.append({"role": "third_party", "text": "No idea"})
     errand.running.finish("They do not know.")
     await asyncio.sleep(0.01)
     again = Errand("the Demo Clinic", "Ask again", "en-IN", call_back=True)
-    assert "just spoken" in (await outbound.start(call, again))["error"]
+    assert "just phoned" in (await outbound.start(call, again))["error"]
     call.last_heard = time.monotonic()
     assert "error" not in await outbound.start(call, again)
 
@@ -261,7 +275,9 @@ def test_places_are_compared_loosely(one, other, same):
 
 async def test_purti_does_not_hang_up_while_the_elder_could_answer(call, outbound, errand):
     pick_up(errand)
-    tools = Toolbox(errand.line, _outbound_tools(errand.running, outbound, errand.line, None))
+    tools = Toolbox(
+        errand.line, _outbound_tools(errand.running, outbound, errand.line, None, SETTINGS)
+    )
     ending = {"why": "elder_must_decide", "outcome": "They need a time.", "last_words": "Bye"}
     assert "ask_elder" in (await tools.execute("finish_call", ending))["error"]
     outbound.ask_elder(errand.running, "10 or 4?")
@@ -274,7 +290,9 @@ async def test_purti_does_not_hang_up_while_the_elder_could_answer(call, outboun
 
 async def test_the_call_can_end_when_the_elder_wants_none_of_the_options(call, outbound, errand):
     pick_up(errand)
-    tools = Toolbox(errand.line, _outbound_tools(errand.running, outbound, errand.line, None))
+    tools = Toolbox(
+        errand.line, _outbound_tools(errand.running, outbound, errand.line, None, SETTINGS)
+    )
     outbound.ask_elder(errand.running, "Visit the branch, or a home visit?")
     await outbound.tell(call, "Neither")
     ending = {"why": "elder_must_decide", "outcome": "They want neither.", "last_words": "Bye"}
@@ -282,7 +300,9 @@ async def test_the_call_can_end_when_the_elder_wants_none_of_the_options(call, o
 
 
 async def test_the_elder_is_only_asked_when_needed(call, outbound, errand):
-    tools = Toolbox(errand.line, _outbound_tools(errand.running, outbound, errand.line, None))
+    tools = Toolbox(
+        errand.line, _outbound_tools(errand.running, outbound, errand.line, None, SETTINGS)
+    )
     question = {"question": "Shall I book it?"}
     known = {"reason": "confirm_what_they_already_asked_for"}
     assert "go ahead" in (await tools.execute("ask_elder", known | question))["error"]
@@ -291,9 +311,14 @@ async def test_the_elder_is_only_asked_when_needed(call, outbound, errand):
     assert (await tools.execute("ask_elder", choice | question))["status"] == "asking"
 
 
+SPEAK = {"words": "Hello", "language": "en-IN", "kind": "normal"}
+
+
 async def test_what_purti_says_is_not_logged_twice(call, outbound, errand):
-    tools = Toolbox(errand.line, _outbound_tools(errand.running, outbound, errand.line, None))
-    assert (await tools.execute("speak", {"words": "Hello"}))["say"] == "Hello"
+    tools = Toolbox(
+        errand.line, _outbound_tools(errand.running, outbound, errand.line, None, SETTINGS)
+    )
+    assert (await tools.execute("speak", SPEAK))["say"] == "Hello"
     assert await rows(errand.line, "tool_calls") == []
 
 
@@ -443,6 +468,9 @@ async def test_documents_are_explained_and_saved(call, settings, outbound, monke
     assert (document["source"], document["translated_text"]) == ("read_aloud", "अनुवाद")
 
 
+SEARCH = {"query": "q", "looking_for": "City Park, Mysuru"}
+
+
 async def test_search_is_only_offered_when_configured(call, settings, outbound, monkeypatch):
     without = elder_toolbox(call, settings, outbound)
     assert "web_search" not in without
@@ -454,9 +482,13 @@ async def test_search_is_only_offered_when_configured(call, settings, outbound, 
         request = httpx.Request("POST", "http://search.test")
         return httpx.Response(200, json={"results": [page]}, request=request)
 
+    async def check_pages(*_):
+        return None
+
+    monkeypatch.setattr("worker.tools.web_search.check_pages", check_pages)
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
     with_key = settings.model_copy(update={"search_api_key": SecretStr("key")})
-    result = await elder_toolbox(call, with_key, outbound).execute("web_search", {"query": "q"})
+    result = await elder_toolbox(call, with_key, outbound).execute("web_search", SEARCH)
     assert len(result["results"][0]["text"]) == 900
 
 
@@ -478,7 +510,7 @@ def test_reading_english_aloud_does_not_change_the_reply_language(call):
     call.heard("en-IN")
     assert "reply in Kannada" in reminder(call)
     call.indian_language = None
-    assert reminder(call).startswith("Reply in English.")
+    assert "Reply in English." in reminder(call)
 
 
 def test_errands_follow_up_but_do_not_go_on_forever(call):
@@ -582,3 +614,163 @@ def test_the_other_line_is_not_mistaken_for_the_elder(call):
     assert call.without_echo("Just a moment more please, I am still checking") == ""
     assert call.without_echo("moment more please, I am still Yes at four") == "Yes at four"
     assert call.without_echo("Is the clinic still open?") == "Is the clinic still open?"
+
+
+def page(number, matches, town=""):
+    return Page(
+        number=number, full_name_on_page="", town_on_page=town, about="A park", matches=matches
+    )
+
+
+async def test_pages_about_something_else_are_left_out(call, settings, outbound, monkeypatch):
+    async def post(_self, _url, **_):
+        pages = [{"title": t, "content": "Open 9 to 5", "url": "U"} for t in ("Here", "Abroad")]
+        request = httpx.Request("POST", "http://search.test")
+        return httpx.Response(200, json={"results": pages}, request=request)
+
+    found = _Pages(
+        proper_name_looked_for="City Park",
+        pages=[page(0, "yes"), page(1, "same_kind_but_another_one")],
+    )
+
+    async def chat_json(*_):
+        return found
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr("worker.checks.chat_json", chat_json)
+    with_key = settings.model_copy(update={"search_api_key": SecretStr("key")})
+    toolbox = elder_toolbox(call, with_key, outbound)
+
+    async def titles():
+        result = await toolbox.execute("web_search", SEARCH)
+        return [page["title"] for page in result["results"]], result["advice"]
+
+    assert (await titles())[0] == ["Here"]
+    found.pages[0] = page(0, "yes", town="Mysuru")  # The page does not mention it.
+    assert (await titles())[0] == []
+    found.proper_name_looked_for = ""
+    assert (await titles())[0] == ["Here", "Abroad"]
+    found.pages = [page(0, "no"), page(1, "no")]
+    none, advice = await titles()
+    assert none == [] and "Search once more" in advice
+    assert "do not search for it again" in (await titles())[1]
+
+
+def fact(heard, problem):
+    return Fact(exact_words=heard, in_digits=heard, problem=problem, settled_later=False)
+
+
+async def test_loose_ends_are_raised_once_before_hanging_up(call, outbound, errand, monkeypatch):
+    last_line = "a_question_to_purti"
+
+    async def check_call(*_):
+        facts = [
+            fact("31 February", "no_such_time_date_or_amount"),
+            fact("9 to 5", "none"),
+        ]
+        return CallCheck(facts=facts, last_line_is=last_line)
+
+    monkeypatch.setattr("worker.session.check_call", check_call)
+    pick_up(errand)
+    tools = Toolbox(
+        errand.line, _outbound_tools(errand.running, outbound, errand.line, None, SETTINGS)
+    )
+    ending = {"why": "goal_reached", "outcome": "On 31 February.", "last_words": "Bye"}
+    errand.line.transcript.append({"role": "third_party", "text": "Shall I add tea?"})
+    assert "add tea" in (await tools.execute("finish_call", ending))["error"]
+    assert "31 February" in (await tools.execute("finish_call", ending))["error"]
+    assert (await tools.execute("finish_call", ending))["done"]
+    assert "unclear" in errand.running.outcome.result()
+
+
+async def test_a_machine_is_never_reported_as_an_answer(call, outbound, errand):
+    pick_up(errand)
+    tools = Toolbox(
+        errand.line, _outbound_tools(errand.running, outbound, errand.line, None, SETTINGS)
+    )
+    ending = {"why": "only_a_machine_answered", "outcome": "All booked.", "last_words": "Bye"}
+    assert (await tools.execute("finish_call", ending))["done"]
+    assert "nothing is arranged" in errand.running.outcome.result()
+
+
+async def test_speaking_happens_once_per_turn_and_in_the_right_script(call, outbound, errand):
+    tools = Toolbox(
+        errand.line, _outbound_tools(errand.running, outbound, errand.line, None, SETTINGS)
+    )
+    assert "script" in (await tools.execute("speak", SPEAK | {"language": "kn-IN"}))["error"]
+    kannada = SPEAK | {"language": "kn-IN", "words": "ನಮಸ್ಕಾರ"}
+    assert "say" in await tools.execute("speak", kannada)
+    assert errand.line.language == "kn-IN"
+    assert "error" in await tools.execute("speak", kannada)
+    tools.new_turn()
+    assert "error" not in await tools.execute("speak", kannada)
+
+
+async def test_the_elder_can_stop_a_call(call, outbound, errand):
+    pick_up(errand)
+    await outbound.start(call, Errand("Other Clinic", "Book a visit", "en-IN"))
+    outbound.ask_elder(errand.running, "10 or 4?")
+    assert outbound.stop(call)["status"] == "stopping"
+    await asyncio.sleep(0.01)
+    assert not errand.running.on_hold and not outbound._next
+    assert "does not want this" in errand.heard.place[-1]
+    # A question that was already on its way must not put the place on hold again.
+    assert "does not want this" in outbound.ask_elder(errand.running, "What name?")["error"]
+    assert not errand.running.on_hold
+    errand.running.finish("Cancelled.")
+    await asyncio.sleep(0.05)
+    assert not outbound.busy(call)
+    assert "error" in outbound.stop(call)
+
+
+async def test_purti_asks_before_phoning_a_place_it_picked(call, settings, outbound):
+    toolbox = elder_toolbox(call, settings, outbound)
+    picked = CALL | {"place_choice": "i_picked_it_myself"}
+    assert "Not called" in (await toolbox.execute("make_phone_call", picked))["error"]
+    assert "Not called" in (await toolbox.execute("make_phone_call", picked))["error"]
+
+    async def dial(_):
+        return "+00", None
+
+    outbound._dial = dial
+    call.last_heard = time.monotonic()  # The elder has answered.
+    assert (await toolbox.execute("make_phone_call", picked))["status"] == "ringing"
+    outbound.end_all_for(call)
+
+
+async def test_words_meant_for_purti_are_not_passed_on(call, settings, outbound, errand):
+    pick_up(errand)
+    toolbox = elder_toolbox(call, settings, outbound)
+    joke = {"message": "How old are you?", "meant_for": "elder_is_talking_to_purti"}
+    assert "Not passed on" in (await toolbox.execute("tell_phone_call", joke))["error"]
+    assert errand.heard.place == []
+
+
+async def test_a_promise_without_action_is_noticed_once(call, settings, outbound, monkeypatch):
+    news = []
+
+    async def unkept_promise(*_):
+        return "phoning the shop"
+
+    async def notify(text, still_true):
+        assert still_true()
+        news.append(text)
+
+    monkeypatch.setattr("worker.session.unkept_promise", unkept_promise)
+    call.notify = notify
+    await session._keep_promises(call, outbound, settings)
+    assert news == []  # Purti has just asked something, so it is the elder's turn.
+    say(call, "agent", "Let me phone the shop.")
+    await session._keep_promises(call, outbound, settings)
+    await session._keep_promises(call, outbound, settings)
+    assert len(news) == 1 and "phoning the shop" in news[0]
+    call.last_heard = time.monotonic()
+    await session._keep_promises(call, outbound, settings)
+    assert len(news) == 2
+
+
+def test_an_echo_is_recognised_in_another_script(call):
+    call.other_line = Call(id="o", session_id="s", language="kn-IN", store=call.store)
+    call.other_line.spoke("ದಯವಿಟ್ಟು ಇನ್ನೊಂದು ಕ್ಷಣ ಇರಿ, ಕೇಳುತ್ತಿದ್ದೇನೆ.")
+    assert call.without_echo("Dayavittu innondu kshana iri, keluttiddene") == ""
+    assert call.without_echo("Please book it for Monday morning") != ""

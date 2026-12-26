@@ -32,6 +32,7 @@ class Tool:
     slow: bool = False  # Purti says "one moment" first.
     private: bool = False  # Leaves the details out of the log and the live panel.
     logged: bool = True  # Not needed for what the transcript already shows.
+    once_per_turn: bool = False  # Models sometimes do the same thing twice in one go.
     ends_call: bool = False
     # Spoken when the tool succeeds, instead of letting the agent reply.
     then_say: dict[Language, str] | None = None
@@ -42,6 +43,7 @@ class Toolbox:
         self._call = call
         self._tools = {tool.name: tool for tool in tools}
         self._uses = 0
+        self._done: set[str] = set()
         self.running = 0
 
     def __getitem__(self, name: str) -> Tool:
@@ -70,6 +72,7 @@ class Toolbox:
 
     def new_turn(self) -> None:
         self._uses = 0
+        self._done.clear()
 
     async def execute(self, name: str, arguments: dict[str, Any]) -> Result:
         """Run a tool. Problems come back as an `error` the agent can work around."""
@@ -81,6 +84,10 @@ class Toolbox:
             return {"error": "Enough tools for one turn. Answer now with what you have."}
         if problem := _problem_with(tool, arguments):
             return {"error": problem}
+        if tool.once_per_turn:
+            if name in self._done:
+                return {"error": "You have just done this. Wait for their reply.", "say": ""}
+            self._done.add(name)
 
         call = self._call
         shown = {"private": True} if tool.private else arguments
@@ -97,8 +104,11 @@ class Toolbox:
             result = {"error": "This did not work just now. Try another way to help."}
         finally:
             self.running -= 1
+        if "error" in result:
+            self._done.discard(name)
         if not tool.logged:
             return result
+        call.journal.append(f"[Purti used {name}{', which failed' if 'error' in result else ''}]")
         ok = "error" not in result
         shown_result = {"ok": ok} if tool.private else result
         call.record("tool_result", "system", tool.name, payload=shown_result)

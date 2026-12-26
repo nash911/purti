@@ -41,6 +41,12 @@ Browser and phone calls run through the same pipeline: caller → Saaras → Sar
 - **Shared context:** each call to a place starts with the caller's conversation so far and any earlier calls to the same place, including the language spoken there.
 - **A task list** (`voice_worker/worker/tasks.py`) keeps every request, condition and order ("only if…") in view during long calls, so that Purti goes on to the next step by itself.
 
+**Purti gets a second look at its own work** (`voice_worker/worker/checks.py`). A busy agent overlooks its own mistakes, so a small separate request answers one narrow question, and code acts on the answer:
+
+- **After a search:** is each page really about what the caller asked for? The others are left out.
+- **Before hanging up on a place:** is a question still open, or did they give a time, date or amount that cannot exist? Then Purti clears it up first, or tells the caller that it is uncertain.
+- **After each reply:** did Purti say it would do something without doing it? Then it is told to do it now, or to say honestly that it cannot.
+
 Both calls share one process, so run a single `voice-worker` instance.
 
 **If the database goes down,** calls carry on. Recent data is read from memory, and writes are queued and replayed once it is back.

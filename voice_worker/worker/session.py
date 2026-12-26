@@ -3,10 +3,11 @@
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from pipecat.frames.frames import (
@@ -28,7 +29,8 @@ from purti_shared.llm import chat
 from purti_shared.models import EventType, Language, Speaker
 
 from .agent import LiteLLMService
-from .language import GREETINGS, ONE_MOMENT, PLEASE_HOLD, TIME_IS_UP
+from .checks import check_call, unkept_promise
+from .language import ARE_YOU_THERE, GREETINGS, ONE_MOMENT, PLEASE_HOLD, TIME_IS_UP, language_of
 from .memory import load_context, save_takeaways, write_greeting
 from .outbound import Errand, OutboundCall, OutboundCalls
 from .pipeline import AudioFormat, CallPipeline, build_pipeline
@@ -49,7 +51,11 @@ OUTBOUND_PROMPT = (_PROMPTS / "outbound_prompt.md").read_text("utf-8")
 
 _INDIA = ZoneInfo("Asia/Kolkata")
 _QUIET_SECONDS = 0.5
-_LONGEST_WAIT_FOR_QUIET = 30
+_LONGEST_WAIT_FOR_QUIET = 60
+# When nothing is heard from a place: how long to wait, and how often to ask if they are there.
+_SILENT_SECONDS = 12
+_SILENT_SECONDS_AFTER_SPEAKING = 40  # They may be looking something up.
+_TIMES_TO_ASK_IF_THERE = 2
 # People answering a business call reply faster than an elder who is thinking.
 _THIRD_PARTY_SILENCE_MS = 1000
 # After this many answers, an errand should be wrapping up.
@@ -111,6 +117,7 @@ async def run_elder_call(
             ),
             ELDER,
             greet,
+            after_reply=lambda: _keep_promises(call, outbound, settings),
         )
     finally:
         greeting.cancel()
@@ -118,6 +125,28 @@ async def run_elder_call(
             clock.cancel()
         outbound.end_all_for(call)
     await save_takeaways(call, settings, known)
+
+
+async def _keep_promises(call: Call, outbound: OutboundCalls, settings: Settings) -> None:
+    """Purti sometimes says "let me call them" and then waits, while the elder waits for Purti."""
+    if outbound.busy(call) or call.nudged_at == call.last_heard:
+        return  # Something is happening, or Purti was reminded already since the elder spoke.
+    if call.transcript[-1]["text"].rstrip().endswith("?"):
+        return  # Purti is waiting for the elder.
+    heard, seen = call.last_heard, len(call.journal)
+
+    def nothing_happened() -> bool:
+        return call.last_heard == heard and len(call.journal) == seen and not outbound.busy(call)
+
+    promise = await unkept_promise(settings, call.journal)
+    if promise and call.notify and nothing_happened():
+        call.nudged_at = heard
+        await call.notify(
+            f"You told the elder that you are doing this now: {promise}. But you did not use a "
+            "tool, so nothing is happening. If they still want it, do it now with the right tool. "
+            "If you cannot, tell the elder so honestly.",
+            nothing_happened,
+        )
 
 
 async def _end_on_time(call: Call, parts: CallPipeline, seconds: int) -> None:
@@ -150,7 +179,7 @@ def elder_toolbox(call: Call, settings: Settings, outbound: OutboundCalls) -> To
 
 def elder_prompt(known: str, toolbox: Toolbox) -> str:
     now = datetime.now(_INDIA)
-    today = f"It is {now:%A, %d %B %Y, %I:%M %p} in India.\n{coming_days(now)}"
+    today = f"This call started on {now:%A, %d %B %Y, %I:%M %p}, India.\n{coming_days(now)}"
     parts = [
         SYSTEM_PROMPT,
         f"# Right now\n{today}",
@@ -180,9 +209,10 @@ def reminder(call: Call, outbound: OutboundCalls | None = None) -> str:
         else ""
     )
     return (
-        f"{tasks}{phone_call} {reply} If they may be in danger, unwell, or being "
-        "cheated, use flag_emergency before you answer, once. Use a tool for facts. Keep it to "
-        "three short sentences at most."
+        f"It is now {datetime.now(_INDIA):%I:%M %p} in India. {tasks}{phone_call} {reply} If they "
+        "doubt a fact, check it again with a tool instead of repeating it. If they may be in "
+        "danger, unwell, or being cheated, use flag_emergency before you answer, once. Use a tool "
+        "for facts. Keep it to three short sentences at most."
     ).strip()
 
 
@@ -196,6 +226,7 @@ async def run_outbound_call(
 ) -> None:
     """Talk to the place Purti has phoned, and report back what they said."""
     parent, errand = outbound.parent, outbound.errand
+    watchers: list[asyncio.Task] = []
     call = Call(
         id=outbound.id,
         session_id=parent.session_id,
@@ -209,12 +240,14 @@ async def run_outbound_call(
     call.record("outbound_connected", "system", errand.who)
     if llm is None:
         prompt = outbound_prompt(errand)
-        llm = LiteLLMService(settings, prompt, lambda: outbound_reminder(call, outbound.on_hold))
-    watcher: asyncio.Task | None = None
+        llm = LiteLLMService(
+            settings, prompt, lambda: outbound_reminder(call, outbound.on_hold, outbound.unwanted)
+        )
 
     async def speak_first(parts: CallPipeline) -> None:
-        nonlocal watcher
-        watcher = asyncio.create_task(_hang_up_when_asked(outbound, parts))
+        watchers.append(asyncio.create_task(_hang_up_when_asked(outbound, parts)))
+        watchers.append(asyncio.create_task(_mind_silence(outbound, call, parts, settings)))
+        call.follow = parts.language.follow
         # While they hold, another language is somebody else in the room.
         parts.language.locked = lambda: outbound.on_hold
         news = " ".join(["[Update] They have answered. Start speaking.", *outbound.news])
@@ -227,14 +260,14 @@ async def run_outbound_call(
             transport,
             audio,
             settings,
-            Toolbox(call, _outbound_tools(outbound, calls, call, transport)),
+            Toolbox(call, _outbound_tools(outbound, calls, call, transport, settings)),
             llm,
             THIRD_PARTY,
             speak_first,
             silence_ms=_THIRD_PARTY_SILENCE_MS,
         )
     finally:
-        if watcher:
+        for watcher in watchers:
             watcher.cancel()
         if not outbound.outcome.done():
             outbound.finish(await _outcome_from_transcript(call, outbound, settings))
@@ -247,6 +280,7 @@ def outbound_prompt(errand: Errand) -> str:
         who=errand.who,
         goal=errand.goal,
         background=errand.background or "None",
+        elder=errand.elder or "Nothing is known",
         elder_conversation=errand.elder_conversation or "Nothing yet.",
         earlier_calls=errand.earlier_calls or "None.",
         language=LANGUAGE_NAMES[errand.language],
@@ -261,9 +295,14 @@ def coming_days(now: datetime) -> str:
     return "Coming days: " + ", ".join(f"{day:%a %d %b}" for day in days) + "."
 
 
-def outbound_reminder(call: Call, on_hold: bool = False) -> str:
+def outbound_reminder(call: Call, on_hold: bool = False, unwanted: bool = False) -> str:
     """Keeps an errand between two mistakes: hanging up too early, and pestering a busy person."""
     speak = f"Speak {LANGUAGE_NAMES[call.language]}."
+    if unwanted:
+        return (
+            f"{speak} The elder does not want this any more, whatever this person offers. Use "
+            "finish_call now, as elder_changed_their_mind."
+        )
     if on_hold:
         return (
             f"{speak} The elder is still answering, and it will reach you as an [Update]. If "
@@ -296,6 +335,35 @@ async def _hang_up_when_asked(outbound: OutboundCall, parts: CallPipeline) -> No
     await parts.worker.cancel()
 
 
+async def _mind_silence(
+    outbound: OutboundCall, call: Call, parts: CallPipeline, settings: Settings
+) -> None:
+    """A line can be open with nobody there, or without sound. Ask, then let go of it."""
+    quiet_since, asked = time.monotonic(), 0
+    heard = call.last_heard
+    while not outbound.outcome.done():
+        await asyncio.sleep(0.5)
+        if call.last_heard != heard:
+            heard, asked = call.last_heard, 0
+        if outbound.on_hold or parts.speaking.agent_is_speaking or not call.transcript:
+            quiet_since = time.monotonic()
+            continue
+        quiet_since = max(quiet_since, heard)
+        patience = _SILENT_SECONDS_AFTER_SPEAKING if call.someone_spoke else _SILENT_SECONDS
+        if time.monotonic() - quiet_since < patience:
+            continue
+        if asked < _TIMES_TO_ASK_IF_THERE and call.say:
+            asked += 1
+            quiet_since = time.monotonic()
+            await call.say(ARE_YOU_THERE)
+            continue
+        if call.someone_spoke:
+            outbound.finish(await _outcome_from_transcript(call, outbound, settings))
+        else:
+            outbound.finish("The line connected, but nobody could be heard. Nothing was arranged.")
+        await parts.worker.stop_when_done()
+
+
 # The model asks far too often when only told not to, but it labels its reasons well.
 _REASONS_TO_ASK = ("choose_an_option", "accept_a_price_or_condition", "give_a_missing_detail")
 _NO_NEED_TO_ASK = {
@@ -309,12 +377,25 @@ _WHY_FINISH = (
     "elder_must_decide",
     "elder_chose_another_place",
     "they_cannot_wait",
+    "elder_changed_their_mind",
+    "wrong_number_or_no_help",
+    "only_a_machine_answered",
+)
+# There is nobody left to clear anything up with.
+_NOTHING_TO_CHECK = (
+    "elder_chose_another_place",
+    "they_cannot_wait",
+    "elder_changed_their_mind",
     "wrong_number_or_no_help",
 )
 
 
 def _outbound_tools(
-    outbound: OutboundCall, calls: OutboundCalls, call: Call, transport: BaseTransport
+    outbound: OutboundCall,
+    calls: OutboundCalls,
+    call: Call,
+    transport: BaseTransport,
+    settings: Settings,
 ) -> list[Tool]:
     async def ask_elder(reason: str, question: str) -> Result:
         if advice := _NO_NEED_TO_ASK.get(reason):
@@ -330,10 +411,32 @@ def _outbound_tools(
         never_asked = outbound.questions_asked == 0
         if why == "elder_must_decide" and never_asked and outbound.can_ask_elder:
             return {"error": "Do not hang up yet. The elder is on the line: use ask_elder now."}
+        if why == "only_a_machine_answered":
+            outbound.finish("Only a recording answered. Nobody was reached, nothing is arranged.")
+            return {"done": True, "say": ""}
+        wrong_script = language_of(last_words) not in (call.language, None)
+        if wrong_script and "script" not in outbound.second_looks:
+            outbound.second_looks.add("script")
+            return {"error": _wrong_script(call.language)}
+        if why not in _NOTHING_TO_CHECK and not outbound.unwanted:
+            doubt, outcome = await _second_look(outbound, call, outcome, settings)
+            if doubt:
+                return {"error": f"Do not hang up yet. {doubt}"}
         outbound.finish(outcome)
         return {"done": True, "say": last_words}
 
-    async def speak(words: str) -> Result:
+    async def speak(words: str, language: Language, kind: str) -> Result:
+        if kind == "i_do_not_have_a_detail_they_need" and outbound.can_ask_elder:
+            return {
+                "error": "Not said. Look for the detail in what you know. If it is not there, the "
+                "elder is on the line: get it with ask_elder."
+            }
+        if language_of(words) not in (language, None):
+            return {"error": _wrong_script(language)}
+        if language != call.language:
+            call.heard(language)
+            if call.follow:
+                call.follow(language)
         return {"spoken": True, "say": words}
 
     async def press_keys(keys: str) -> Result:
@@ -354,9 +457,22 @@ def _outbound_tools(
                     "type": "string",
                     "description": "One or two short spoken sentences, in the language you are "
                     "speaking with them. Ask only what the staff of this place can know or do.",
-                }
+                },
+                "language": {
+                    "type": "string",
+                    "enum": list(LANGUAGE_NAMES),
+                    "description": "The language this person wants. If they ask for another one, "
+                    "or say that they do not know this one, change it.",
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["normal", "i_do_not_have_a_detail_they_need"],
+                    "description": "Whether you are telling them that you lack a detail about "
+                    "the elder that they asked for.",
+                },
             },
             logged=False,
+            once_per_turn=True,
         ),
         Tool(
             name="finish_call",
@@ -412,6 +528,38 @@ def _outbound_tools(
     ]
 
 
+def _wrong_script(language: Language) -> str:
+    return f"Not said. Write it in {LANGUAGE_NAMES[language]}, in its own script, and try again."
+
+
+async def _second_look(
+    outbound: OutboundCall, call: Call, outcome: str, settings: Settings
+) -> tuple[str, str]:
+    """Hanging up is final, so look for loose ends first. Each kind is raised only once.
+
+    Returns what still has to be cleared up, if anything, and the outcome with its doubts.
+    """
+    found = await check_call(settings, call.transcript)
+    if found is None:
+        return "", outcome
+    last = call.transcript[-1]
+    # The label alone is too eager, but speech recognition does write question marks.
+    asked = last["role"] == "third_party" and "?" in last["text"]
+    unanswered = found.open_question and asked
+    if unanswered and "reply" not in outbound.second_looks:
+        outbound.second_looks.add("reply")
+        return f"They are waiting for your reply to this: {last['text']}", outcome
+    if found.doubts and "unclear" not in outbound.second_looks:
+        outbound.second_looks.add("unclear")
+        return (
+            f"This cannot be right: {found.doubts} Ask them to say it once more. Do not suggest "
+            "an answer yourself."
+        ), outcome
+    if found.doubts:
+        outcome += f" But they said {found.doubts}, which is unclear. Say so, and do not guess."
+    return "", outcome
+
+
 async def _outcome_from_transcript(call: Call, outbound: OutboundCall, settings: Settings) -> str:
     """They hung up before Purti could finish, but may already have answered."""
     if not any(line["role"] == "third_party" for line in call.transcript):
@@ -419,7 +567,8 @@ async def _outcome_from_transcript(call: Call, outbound: OutboundCall, settings:
     conversation = "\n".join(f"{line['role']}: {line['text']}" for line in call.transcript)
     prompt = (
         f"This phone call ended early. The elder wanted: {outbound.errand.goal}\n"
-        "In one or two English sentences, say what the third party answered. Use only what they "
+        "In one or two English sentences, say what the third party answered and how things stood "
+        "at the end, including anything that Purti cancelled or turned down. Use only what was "
         "said. If they did not answer, say so."
     )
     messages = [{"role": "system", "content": prompt}, {"role": "user", "content": conversation}]
@@ -441,6 +590,7 @@ async def _converse(
     roles: Roles,
     start: Starter,
     silence_ms: int | None = None,
+    after_reply: Callable[[], Coroutine[Any, Any, None]] | None = None,
 ) -> None:
     parts = build_pipeline(
         settings,
@@ -558,6 +708,8 @@ async def _converse(
     async def on_agent_turn(_aggregator, message) -> None:
         call.spoke(message.content)
         await record(roles.said, "agent", message.content, parts.voice.language)
+        if after_reply and message.content:
+            call.save(after_reply())
 
     @parts.latency.event_handler("on_latency_measured")
     async def on_latency(_observer, seconds: float) -> None:

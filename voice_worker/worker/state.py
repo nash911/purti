@@ -40,6 +40,8 @@ class Call:
     say: Callable[[dict[Language, str]], Awaitable[None]] | None = None
     last_heard: float = 0.0  # When the other person last spoke, on the monotonic clock.
     other_line: "Call | None" = None  # The call that runs alongside this one.
+    nudged_at: float = -1.0  # `last_heard` when Purti was last reminded of a promise.
+    follow: Callable[[Language], None] | None = None  # Switches the language being listened for.
     _said: list[tuple[float, str]] = field(default_factory=list)
     _saves: set[asyncio.Task] = field(default_factory=set)
 
@@ -47,6 +49,10 @@ class Call:
         self.language = language
         if language != "en-IN":
             self.indian_language = language
+
+    @property
+    def someone_spoke(self) -> bool:
+        return any(line["role"] != "agent" for line in self.transcript)
 
     def spoke(self, text: str) -> None:
         """Note what Purti said here, to recognise its echo on the other line."""
@@ -115,5 +121,26 @@ class Call:
         await asyncio.gather(*self._saves, return_exceptions=True)
 
 
+# Speech recognition may write the same Kannada or Hindi words in Latin letters, so echoes are
+# compared by their consonants. Both scripts list their letters in the same order in Unicode.
+_CONSONANTS = dict(
+    zip(
+        range(0x15, 0x3A),
+        "k k g g n c c j j n t t d d n t t d d n n p p b b m y r r l l l v s s s h".split(),
+        strict=True,
+    )
+)
+
+
 def _bare(word: str) -> str:
-    return re.sub(r"[.,?!;:।]", "", word).lower()
+    word = re.sub(r"[.,?!;:।]", "", word).lower()
+    letters = []
+    for letter in word:
+        code = ord(letter)
+        for start in (0x0900, 0x0C80):  # Devanagari and Kannada
+            if start <= code < start + 0x80:
+                offset = code - start
+                letter = "n" if offset == 0x02 else _CONSONANTS.get(offset, "")
+        letters.append(letter)
+    sounds = re.sub(r"[aeiou\W]|(?<=[bcdgjkpst])h", "", "".join(letters))
+    return re.sub(r"(.)\1+", r"\1", sounds) or word
