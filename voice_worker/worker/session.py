@@ -46,12 +46,15 @@ from .outbound import Errand, OutboundCall, OutboundCalls
 from .pipeline import AudioFormat, CallPipeline, Pauses, build_pipeline
 from .state import Call, in_english_letters
 from .tasks import update_tasks
+from .tools.cricket import cricket_tool
 from .tools.documents import explain_document_tool
 from .tools.emergency import emergency_tool
 from .tools.maps import maps_tools
 from .tools.memory import memory_tools
 from .tools.phone_call import phone_call_tools
 from .tools.registry import Result, Tool, Toolbox
+from .tools.schemes import schemes_tool
+from .tools.trains import train_tools
 from .tools.weather import weather_tool
 from .tools.web_search import web_search_tool
 
@@ -210,16 +213,20 @@ async def _say_when_quiet(
 
 def elder_toolbox(call: Call, settings: Settings, outbound: OutboundCalls) -> Toolbox:
     tools = [
-        weather_tool(call),
+        weather_tool(call, settings),
         explain_document_tool(call, settings),
         *phone_call_tools(call, outbound),
         *memory_tools(call),
         emergency_tool(call),
     ]
     if settings.search_api_key:
-        tools.insert(0, web_search_tool(call, settings))
+        tools = [web_search_tool(call, settings), schemes_tool(settings), *tools]
     if settings.google_maps_api_key:
         tools = maps_tools(call, settings) + tools
+    if settings.cricket_api_key:
+        tools.append(cricket_tool(settings))
+    if settings.railradar_api_key:
+        tools += train_tools(call, settings)
     return Toolbox(call, tools)
 
 

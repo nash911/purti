@@ -38,9 +38,12 @@ from worker.session import (
 )
 from worker.state import Call, in_english_letters
 from worker.tasks import update_tasks
+from worker.tools.cricket import _Scores, cricket_tool
 from worker.tools.maps import _later, maps_tools
 from worker.tools.registry import MAX_TOOL_USES_PER_TURN, Toolbox
-from worker.tools.weather import _likely
+from worker.tools.schemes import schemes_tool
+from worker.tools.trains import train_tools
+from worker.tools.weather import _air, _likely
 
 SETTINGS = Settings()
 ELDER = "00000000-0000-0000-0000-000000000001"
@@ -1091,3 +1094,124 @@ def test_spelling_in_english_letters():
     assert in_english_letters("ಮದ್ದೂರಿನಲ್ಲಿ ಮಳೆ, BTM") == "maddurinalli male, BTM"
     assert in_english_letters("ಬೆಂಗಳೂರು") == "bengaluru"
     assert in_english_letters("मुंबई") == "munbai"
+
+
+def answering(monkeypatch, bodies):
+    """Pretend that each address answers with a body, and note what was asked."""
+    asked = []
+
+    async def get(_self, url, params=None, **_):
+        asked.append((url, params))
+        body = next(body for end, body in bodies.items() if url.endswith(end))
+        status = 404 if "error" in body else 200
+        return httpx.Response(status, json=body, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    return asked
+
+
+async def test_cricket_shows_the_match_they_mean_and_asks_rarely(settings, monkeypatch):
+    def match(kind, first, second, **more):
+        teams = {"t1": first, "t2": second, "series": "Demo Cup"}
+        return {"ms": kind, "dateTimeGMT": "2026-01-01T13:30:00", **teams, **more}
+
+    data = [
+        match("result", "Demo Town [DT]", "Other Town [OT]", status="Demo Town won"),
+        match(
+            "result", "India [IND]", "Sri Lanka [SL]", t1s="259/6 (20)", status="India won by 17"
+        ),
+        match("fixture", "India [IND]", "Australia [AUS]", status="Match not started"),
+    ]
+    monkeypatch.setattr("worker.tools.cricket._scores", _Scores())
+    asked = answering(monkeypatch, {"/cricScore": {"status": "success", "data": data}})
+    key = settings.model_copy(update={"cricket_api_key": SecretStr("key")})
+    run = cricket_tool(key).run
+    found = await run(team="India")
+    assert "Thursday 01 January, 07:00 PM" in found["finished"][0]
+    assert "India 259/6 (20) against Sri Lanka" in found["finished"][0]
+    assert len(found["finished"]) == len(found["coming up"]) == 1
+    assert "India" in (await run(team="any"))["finished"][0]
+    assert "error" in await run(team="Atlantis")
+    assert len(asked) == 1
+
+
+TRAIN = {"number": "12345", "name": "Demo Express"}
+
+
+@pytest.fixture
+def trains(call, settings):
+    call.known = "Bengaluru, Mysuru"
+    key = settings.model_copy(update={"railradar_api_key": SecretStr("key")})
+    return {tool.name: tool for tool in train_tools(call, key)}
+
+
+async def test_trains_between_two_towns(trains, monkeypatch):
+    monkeypatch.setattr("worker.tools.trains._stations", {})
+
+    def train(leaves):
+        stops = {"from": {"name": "A", "departure": leaves}, "to": {"name": "B", "arrival": "9"}}
+        return {"train": TRAIN, "duration": 125, **stops}
+
+    listed = {"data": {"trains": [train("18:00"), train("06:00")]}}
+    stations = {"data": [{"code": "X", "name": "X", "popularity": 1}]}
+    asked = answering(monkeypatch, {"/search/stations": stations, "/between/X/X": listed})
+    trip = {"start": "Bangalore", "destination": "Mysore", "date": "2099-01-31"}
+    found = await trains["trains_between"].run(**trip)
+    assert "leaves A 06:00" in found["trains"][0]
+    assert "2 hours 5 minutes" in found["trains"][0]
+    before = len(asked)
+    await trains["trains_between"].run(**trip)
+    assert len(asked) == before + 1  # The stations are known by now.
+    assert "error" in await trains["trains_between"].run(**trip | {"date": "tomorrow"})
+
+
+async def test_when_a_late_train_arrives(trains, monkeypatch):
+    stop = {"stationName": "Mysuru Jn", "scheduledArrival": "2026-01-01T23:50:00+05:30"}
+    live = {"trainNumber": "12345", "trainName": "Demo", "delayMinutes": 20, "route": [stop]}
+    answering(monkeypatch, {"/12345/live": {"data": live}})
+    found = await trains["train_status"].run(train="1 2 3 4 5", station_name="Mysore")
+    assert found["how_late"] == "20 minutes late"
+    assert "Friday at 12:10 AM" in found["at_their_station"]
+    found = await trains["train_status"].run(train="12345", station_name="Atlantis")
+    assert "does not stop" in found["at_their_station"]
+
+
+async def test_pnr_is_private_and_must_have_ten_digits(trains, monkeypatch):
+    assert trains["pnr_status"].private
+    assert "has 9" in (await trains["pnr_status"].run(pnr="123456789"))["error"]
+    answering(monkeypatch, {"/pnr/1234567890": {"error": {"message": "PNR not found"}}})
+    assert (await trains["pnr_status"].run(pnr="123 456 7890"))["error"] == "PNR not found"
+
+
+async def test_schemes_come_from_official_sites_only(settings, monkeypatch):
+    empty = {"title": "S", "url": "U", "content": "Are you sure you want to sign out?"}
+    results = [empty, empty | {"content": "Rs 1200 a month"}]
+
+    async def post(_self, url, json, **_):
+        assert json["include_domains"] == ["gov.in", "nic.in"]
+        return httpx.Response(200, json={"results": results}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    key = settings.model_copy(update={"search_api_key": SecretStr("key")})
+    run = schemes_tool(key).run
+    found = await run(query="old age pension", state="Karnataka")
+    assert [page["text"] for page in found["pages"]] == ["Rs 1200 a month"]
+    results.pop()
+    assert "error" in await run(query="old age pension", state="Karnataka")
+
+
+@pytest.mark.parametrize(("aqi", "warned"), [(60, False), (250, True)])
+async def test_air_is_measured_on_the_indian_scale(settings, monkeypatch, aqi, warned):
+    google = {"code": "uaqi", "aqi": 1, "category": "Bad"}
+    india = {"code": "ind_cpcb", "aqi": aqi, "category": "Some"}
+    body = {"indexes": [google, india], "healthRecommendations": {"elderly": "Stay in"}}
+
+    async def post(_self, url, **_):
+        return httpx.Response(200, json=body, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    key = settings.model_copy(update={"google_maps_api_key": SecretStr("key")})
+    async with httpx.AsyncClient() as client:
+        air = await _air(client, key, {"latitude": 1, "longitude": 1})
+    assert air["air_now"] == f"AQI {aqi}, some"
+    assert ("for_older_people" in air) is warned

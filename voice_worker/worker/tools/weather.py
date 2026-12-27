@@ -1,16 +1,24 @@
-"""Weather and local time from Open-Meteo, which needs no key."""
+"""Weather and local time from Open-Meteo, which needs no key, and air quality from Google."""
 
+import asyncio
+import logging
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import httpx
 
+from purti_shared.config import Settings
+
 from ..checks import CITY_NAMES, misheard_place
 from ..state import Call
 from .registry import Result, Tool
 
+logger = logging.getLogger(__name__)
+
 _PLACES_URL = "https://geocoding-api.open-meteo.com/v1/search"
 _WEATHER_URL = "https://api.open-meteo.com/v1/forecast"
+_AIR_URL = "https://airquality.googleapis.com/v1/currentConditions:lookup"
+_BAD_AIR = 100  # On the Indian scale, where 500 is the worst.
 _NEW_NAMES = {old: new for new, old in CITY_NAMES.items()}
 # WMO weather codes: the first code of each group, and what the group means.
 _SKY = (
@@ -27,7 +35,7 @@ _SKY = (
 )
 
 
-def weather_tool(call: Call) -> Tool:
+def weather_tool(call: Call, settings: Settings) -> Tool:
     async def weather_and_time(town: str, region: str) -> Result:
         if problem := misheard_place(call, town):
             return {"error": problem}
@@ -41,17 +49,20 @@ def weather_tool(call: Call) -> Tool:
                     "nearest large town."
                 }
             place = max(places, key=lambda place: _likely(place, region))
-            response = await client.get(
-                _WEATHER_URL,
-                params={
-                    "latitude": place["latitude"],
-                    "longitude": place["longitude"],
-                    "current": "temperature_2m,weather_code",
-                    "daily": "weather_code,temperature_2m_max,temperature_2m_min,"
-                    "precipitation_probability_max,sunrise,sunset",
-                    "timezone": "auto",
-                    "forecast_days": 7,
-                },
+            response, air = await asyncio.gather(
+                client.get(
+                    _WEATHER_URL,
+                    params={
+                        "latitude": place["latitude"],
+                        "longitude": place["longitude"],
+                        "current": "temperature_2m,weather_code",
+                        "daily": "weather_code,temperature_2m_max,temperature_2m_min,"
+                        "precipitation_probability_max,sunrise,sunset",
+                        "timezone": "auto",
+                        "forecast_days": 7,
+                    },
+                ),
+                _air(client, settings, place),
             )
         weather = response.raise_for_status().json()
         now, daily = weather["current"], weather["daily"]
@@ -71,11 +82,13 @@ def weather_tool(call: Call) -> Tool:
                 for i, date in enumerate(daily["time"])
                 if date >= f"{local:%Y-%m-%d}"  # Just after midnight, yesterday is still there.
             ],
+            **air,
         }
 
     return Tool(
         name="weather_and_time",
-        description="The weather now and for the next days, rain, sunrise and sunset, and the "
+        description="The weather now and for the next days, rain, sunrise and sunset, how "
+        "clean the air is, and the "
         "local time, for any town in the world. Always use this for weather, and for the time in "
         "another country, never a web search. The date and time in India are in your notes.",
         run=weather_and_time,
@@ -91,6 +104,35 @@ def weather_tool(call: Call) -> Tool:
             },
         },
     )
+
+
+async def _air(client: httpx.AsyncClient, settings: Settings, place: dict) -> dict[str, str]:
+    """How clean the air is on the Indian scale. Nothing if that is not known."""
+    if not settings.google_maps_api_key:
+        return {}
+    try:
+        response = await client.post(
+            _AIR_URL,
+            headers={"X-Goog-Api-Key": settings.google_maps_api_key.get_secret_value()},
+            json={
+                "location": {"latitude": place["latitude"], "longitude": place["longitude"]},
+                "extraComputations": ["LOCAL_AQI", "HEALTH_RECOMMENDATIONS"],
+                "languageCode": "en",
+            },
+        )
+        found = response.raise_for_status().json()
+    except httpx.HTTPError as error:
+        logger.warning("Air quality is not known: %s", type(error).__name__)
+        return {}
+    # Google's own scale runs the other way, so only use the one that India knows.
+    for index in found.get("indexes", []):
+        if index.get("code") == "ind_cpcb" and "aqi" in index:
+            air = {"air_now": f"AQI {index['aqi']}, {index['category'].lower()}"}
+            if index["aqi"] > _BAD_AIR:
+                advice = found.get("healthRecommendations", {}).get("elderly", "")
+                air["for_older_people"] = advice[:300]
+            return air
+    return {}
 
 
 def _likely(place: dict, region: str) -> tuple[bool, bool, int]:

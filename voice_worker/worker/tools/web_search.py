@@ -134,7 +134,8 @@ def web_search_tool(call: Call, settings: Settings) -> Tool:
     return Tool(
         name="web_search",
         description="Search the web, which many people call Google. For anything current that no "
-        "other tool covers: schemes, trains, prices, sports, news. "
+        "other tool covers: prices, sports, news. Also "
+        "for what the right tool could not answer. "
         f"{not_for}If the first search does not "
         "answer the question, search again with different words.",
         run=web_search,
