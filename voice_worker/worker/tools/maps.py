@@ -7,7 +7,8 @@ import httpx
 
 from purti_shared.config import Settings
 
-from ..checks import mentions, same_name
+from ..checks import mentions, misheard_place, same_name
+from ..state import Call
 from .registry import Result, Tool
 
 _INDIA = ZoneInfo("Asia/Kolkata")
@@ -25,6 +26,7 @@ _PLACE_FIELDS = (
 )
 _ROUTE_FIELDS = (
     "routes.localizedValues",
+    "routes.description",
     "routes.legs.steps.travelMode",
     "routes.legs.steps.localizedValues",
     "routes.legs.steps.transitDetails",
@@ -49,7 +51,7 @@ _UNSURE = (
 )
 
 
-def maps_tools(settings: Settings) -> list[Tool]:
+def maps_tools(call: Call, settings: Settings) -> list[Tool]:
     async def ask_google(url: str, fields: str, body: dict) -> dict:
         headers = {
             "X-Goog-Api-Key": settings.google_maps_api_key.get_secret_value(),
@@ -61,6 +63,8 @@ def maps_tools(settings: Settings) -> list[Tool]:
 
     async def find_place(looking_for: str, name: str, where: str) -> Result:
         name, where = ("" if text.strip().lower() == _ANY else text for text in (name, where))
+        if where and (problem := misheard_place(call, where)):
+            return {"error": problem}
         found = await ask_google(
             _PLACES_URL,
             ",".join(f"places.{field}" for field in _PLACE_FIELDS),
@@ -87,6 +91,9 @@ def maps_tools(settings: Settings) -> list[Tool]:
     async def directions(
         start: str, destination: str, travel_by: str, leave_at: str = "now"
     ) -> Result:
+        for place in (start, destination):
+            if problem := misheard_place(call, place):
+                return {"error": problem}
         # Google takes a time only for buses and trains, unless we pay for traffic forecasts.
         leaving = _later(leave_at) if travel_by == "bus_or_train" else None
         found = await ask_google(
@@ -108,10 +115,11 @@ def maps_tools(settings: Settings) -> list[Tool]:
         result = {
             "distance": _text(route, "distance"),
             "takes": _text(route, "duration"),
-            "advice": "From Google Maps. Give the time first, and then only the next step or two.",
+            "main_road": route.get("description") or "not known",
+            "fare": _text(route, "transitFare") or "not known, so say so and do not estimate it",
+            "advice": "From Google Maps. Give the time first. Name only roads, stops and lines "
+            "that are here, and add no directions of your own.",
         }
-        if fare := _text(route, "transitFare"):
-            result["fare"] = fare
         if travel_by == "bus_or_train":
             result["steps"] = _journey(steps)
             if not any("transitDetails" in step for step in steps):
@@ -126,7 +134,8 @@ def maps_tools(settings: Settings) -> list[Tool]:
             name="find_place",
             description="Look up places on Google Maps: shops, offices, hospitals, restaurants, "
             "sights. Gives the address, opening hours for today and the coming days, whether it "
-            "is open now, and the phone number. Always use this for a place, not a web search.",
+            "is open now, and the phone number. Always use this for a place, not a web search. "
+            "If any place of a kind will do, look straight away and suggest the best one.",
             run=find_place,
             parameters={
                 "looking_for": {

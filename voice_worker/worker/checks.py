@@ -19,7 +19,7 @@ from purti_shared.llm import chat, chat_json
 from purti_shared.models import Language
 
 from .language import may_ask_for_a_language
-from .state import was_said
+from .state import Call, in_english_letters, was_said
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +49,7 @@ _COMMON_IN_NAMES = set(
     "centre center central city public general government library park school college bank office "
     "post police station temple services company road street nagar cross main".split()
 )
+_TIMES_TO_DOUBT = 2
 _NAMES_ALIKE = 0.6  # "Kimli" and "Kim Lee" are, "Airlines" and "Renaissance" are not.
 # Both names are in daily use, so treat them as one.
 CITY_NAMES = {
@@ -212,6 +213,34 @@ async def check_pages(
             doubt = doubt or "the page does not show the town"
         useful[page.number] = (page.about, doubt)
     return useful
+
+
+def misheard_place(call: Call, place: str) -> str:
+    """Models sometimes turn a town they heard into a better known one that looks like it.
+
+    A place that resembles nothing they heard is fine: they may know it from somewhere else.
+    """
+    names = [
+        place,
+        *(
+            name
+            for pair in CITY_NAMES.items()
+            for name in pair
+            if any(known in place.lower() for known in pair)
+        ),
+    ]
+    if any(call.has_come_up(name) for name in names):
+        return ""
+    word = next(filter(None, map(call.heard_like, re.findall(r"\w{4,}", place))), "")
+    doubt = (place.lower(), call.last_heard)
+    if not word or call.doubted[doubt] >= _TIMES_TO_DOUBT:
+        return ""
+    call.doubted[doubt] += 1
+    return (
+        f'Wrong place. They did not say {place}, they said "{word}", which is '
+        f'"{in_english_letters(word)}" in English letters. Use the tool again now with exactly '
+        "that name, only without its ending."
+    )
 
 
 def same_name(asked: str, on_page: str, text: str, where: str) -> str:

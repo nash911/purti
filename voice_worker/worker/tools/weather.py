@@ -5,7 +5,8 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from ..checks import CITY_NAMES
+from ..checks import CITY_NAMES, misheard_place
+from ..state import Call
 from .registry import Result, Tool
 
 _PLACES_URL = "https://geocoding-api.open-meteo.com/v1/search"
@@ -26,8 +27,10 @@ _SKY = (
 )
 
 
-def weather_tool() -> Tool:
+def weather_tool(call: Call) -> Tool:
     async def weather_and_time(town: str, region: str) -> Result:
+        if problem := misheard_place(call, town):
+            return {"error": problem}
         town = _NEW_NAMES.get(town.strip().lower(), town.strip())
         async with httpx.AsyncClient(timeout=6) as client:
             found = await client.get(_PLACES_URL, params={"name": town, "count": 10})

@@ -3,10 +3,12 @@
 import asyncio
 import re
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from typing import Any
+from unicodedata import name
 
 from purti_shared.db import ResilientStore
 from purti_shared.events import record_event
@@ -15,6 +17,7 @@ from purti_shared.models import CallEvent, EventType, Language, Speaker
 # When both people are in one room, each phone picks up what Purti says on the other.
 _ECHO_SECONDS = 15
 _ECHO_WORDS = 4
+_LOOKS_LIKE = 0.5  # "Mandya" and "Maddur" do, "Mumbai" and "male" do not.
 _MOST = 0.6  # Of the words in a quotation, since the model may not copy it exactly.
 
 
@@ -28,6 +31,9 @@ class Call:
     # Deletes the recordings of their calls, if there can be any.
     delete_recordings: Callable[[], Awaitable[None]] | None = None
     name: str = ""  # What to call the elder, once it is known.
+    known: str = ""  # What Purti remembered about them when the call began.
+    # How often the agent was asked to look again at a place, after which words of the elder.
+    doubted: Counter[tuple[str, float]] = field(default_factory=Counter)
     # The last language other than English they spoke. Letters are often read out in English.
     indian_language: Language | None = None
     transcript: list[dict[str, str]] = field(default_factory=list)
@@ -91,6 +97,27 @@ class Call:
             ]
         )
         return was_said(quote, said)
+
+    def has_come_up(self, name: str) -> bool:
+        """Whether a name is in this conversation or in what Purti remembers, in any script."""
+        # Kannada and Hindi add endings to a name, as in "Maddurinalli".
+        heard = [_loosely(word) for word in self._words()]
+        parts = [_loosely(word) for word in re.findall(r"\w+", name)]
+        return any(len(part) > 1 and any(w.startswith(part) for w in heard) for part in parts)
+
+    def heard_like(self, name: str) -> str:
+        """The word that a name was probably misread from, if one looks like it."""
+        name, best, word_for = name.lower(), _LOOKS_LIKE, ""
+        for word in self._words():
+            spelt = in_english_letters(word).lower()[: len(name)]
+            alike = SequenceMatcher(None, name, spelt, False).ratio()
+            if len(spelt) > 3 and alike >= best:
+                best, word_for = alike, word
+        return word_for
+
+    def _words(self) -> list[str]:
+        said = [self.known, self.hearing, *(line["text"] for line in self.transcript)]
+        return re.sub(r"[.,?!;:।]", " ", " ".join(said)).split()
 
     def spoke(self, text: str) -> None:
         """Note what Purti said here, to recognise its echo on the other line."""
@@ -192,6 +219,40 @@ _SAME_SOUNDS = (
     ("ph|f", "p"),
     ("wh|w", "v"),
 )
+
+
+# Letters whose Unicode names are not how people in India spell the sound.
+_SPELT = {"CA": "CHA", "CHA": "CHHA", "NGA": "NA", "NYA": "NA", "SSA": "SHA", "VOCALIC R": "RU"}
+
+
+def in_english_letters(text: str) -> str:
+    """Spell Kannada and Hindi words in English letters, which the model often gets wrong."""
+    letters: list[str] = []
+    for char in text:
+        found = re.fullmatch(
+            r"(?:KANNADA|DEVANAGARI) (LETTER|VOWEL SIGN|SIGN) (.+)", name(char, "")
+        )
+        if not found:
+            letters.append(char)
+            continue
+        kind, sound = found.groups()
+        sound = _SPELT.get(sound, sound).lower()
+        if kind == "SIGN":  # Such as the one that takes the vowel away.
+            if sound == "virama" and letters:
+                letters[-1] = letters[-1].removesuffix("a")
+            elif sound in ("anusvara", "candrabindu"):
+                letters.append("n")
+            continue
+        if kind == "VOWEL SIGN" and letters:
+            letters[-1] = letters[-1].removesuffix("a")
+        sound = re.sub(r"^([tdnl])\1", r"\1", sound)  # TTA is a single letter.
+        letters.append(re.sub(r"([aeiou])\1", r"\1", sound))
+    return "".join(letters)
+
+
+def _loosely(word: str) -> str:
+    """Also treats "Chicago" and "Shikago" as the same."""
+    return re.sub("ch|sh|c", "s", _sounds(word))
 
 
 def _has_consonant(word: str) -> bool:

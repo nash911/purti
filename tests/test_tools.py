@@ -15,7 +15,7 @@ from purti_shared.db import ResilientStore
 from purti_shared.documents import Explanation
 from worker import session
 from worker.agent import _chunks, with_reminder
-from worker.checks import CallCheck, Fact, Page, _Pages
+from worker.checks import CallCheck, Fact, Page, _Pages, misheard_place
 from worker.language import STILL_CHECKING, TIME_IS_NEARLY_UP, TIME_IS_UP
 from worker.memory import (
     as_name,
@@ -36,7 +36,7 @@ from worker.session import (
     outbound_reminder,
     reminder,
 )
-from worker.state import Call
+from worker.state import Call, in_english_letters
 from worker.tasks import update_tasks
 from worker.tools.maps import _later, maps_tools
 from worker.tools.registry import MAX_TOOL_USES_PER_TURN, Toolbox
@@ -603,8 +603,9 @@ PLACE = {
 
 
 @pytest.fixture
-def google(settings, monkeypatch):
+def google(call, settings, monkeypatch):
     """Find a place with a pretended answer from Google Maps."""
+    call.known = "Koramangala, Mysuru, A1 bb, B1 cc"
     answers = []
 
     async def post(_self, url, **_):
@@ -612,7 +613,7 @@ def google(settings, monkeypatch):
 
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
     key = settings.model_copy(update={"google_maps_api_key": SecretStr("key")})
-    tools = {tool.name: tool.run for tool in maps_tools(key)}
+    tools = {tool.name: tool.run for tool in maps_tools(call, key)}
 
     async def use(tool, answer, **arguments):
         answers.append(answer)
@@ -656,14 +657,14 @@ async def test_directions_name_the_bus(google):
         "localizedValues": {"duration": {"text": "20 mins"}, "distance": {"text": "5 km"}},
         "legs": [{"steps": [{"travelMode": "WALK"}, {"transitDetails": ride}]}],
     }
-    trip = {"start": "A", "destination": "B", "travel_by": "bus_or_train"}
+    trip = {"start": "Koramangala", "destination": "Mysuru", "travel_by": "bus_or_train"}
     found = await google("directions", {"routes": [route]}, **trip)
     assert found["takes"] == "20 mins"
     assert found["steps"] == ["Bus 1A towards Town, from Here to There, 3 stops"]
 
 
 async def test_no_bus_at_night_is_explained(google):
-    trip = {"start": "A", "destination": "B", "travel_by": "bus_or_train"}
+    trip = {"start": "Koramangala", "destination": "Mysuru", "travel_by": "bus_or_train"}
     found = await google("directions", {"routes": [{"legs": [{"steps": [{}]}]}]}, **trip)
     assert "no bus" in found["advice"]
 
@@ -1058,3 +1059,35 @@ async def test_a_cancelled_call_is_not_reported_again(call, outbound, errand):
 def test_purti_knows_that_it_can_search(call):
     assert "Google" in reminder(call, can_search=True)
     assert "Google" not in reminder(call)
+
+
+@pytest.mark.parametrize("wrong", ["Mandya", "Muddebihal", "Muddenahalli, Karnataka"])
+def test_a_misread_town_is_questioned(call, wrong):
+    call.transcript.append({"role": "elder", "text": "ನಾಳೆ ಮದ್ದೂರಿನಲ್ಲಿ ಮಳೆ ಬರುತ್ತಾ?"})
+    assert not misheard_place(call, "Maddur")
+    assert "maddurinalli" in misheard_place(call, wrong)
+    assert misheard_place(call, wrong)
+    assert not misheard_place(call, wrong)  # It may be right after all, so never get stuck.
+    assert not misheard_place(call, "Chennai")  # Not from their words, so it is known otherwise.
+
+
+@pytest.mark.parametrize(
+    ("words", "town"),
+    [
+        ("ಬೆಂಗಳೂರಲ್ಲಿ ಮಳೆ ಇದೆಯಾ", "Bangalore"),
+        ("ಬೆಂಗಳೂರಲ್ಲಿ ಮಳೆ ಇದೆಯಾ", "BTM Layout, Bengaluru"),
+        ("मैसूर में मौसम कैसा है", "Mysuru"),
+        ("दुबई में क्या टाइम हुआ", "Dubai"),
+        ("Will it rain in Bombay?", "Mumbai"),
+        ("शिकागो में", "Chicago"),
+    ],
+)
+def test_a_town_is_recognised_in_any_script(call, words, town):
+    call.transcript.append({"role": "elder", "text": words})
+    assert not misheard_place(call, town)
+
+
+def test_spelling_in_english_letters():
+    assert in_english_letters("ಮದ್ದೂರಿನಲ್ಲಿ ಮಳೆ, BTM") == "maddurinalli male, BTM"
+    assert in_english_letters("ಬೆಂಗಳೂರು") == "bengaluru"
+    assert in_english_letters("मुंबई") == "munbai"

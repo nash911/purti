@@ -44,7 +44,7 @@ from .language import (
 from .memory import load_context, save_takeaways, write_greeting
 from .outbound import Errand, OutboundCall, OutboundCalls
 from .pipeline import AudioFormat, CallPipeline, Pauses, build_pipeline
-from .state import Call
+from .state import Call, in_english_letters
 from .tasks import update_tasks
 from .tools.documents import explain_document_tool
 from .tools.emergency import emergency_tool
@@ -63,6 +63,7 @@ OUTBOUND_PROMPT = (_PROMPTS / "outbound_prompt.md").read_text("utf-8")
 
 _INDIA = ZoneInfo("Asia/Kolkata")
 _QUIET_SECONDS = 0.5
+_STILL_UP_UNTIL = 4
 _LONGEST_WAIT_FOR_QUIET = 60
 # When nothing is heard from a place: how long to wait, and how often to ask if they are there.
 _SILENT_SECONDS = 12
@@ -107,7 +108,7 @@ async def run_elder_call(
     recorder: FrameProcessor | None = None,
 ) -> None:
     """Hold the conversation until the caller leaves. The `calls` row must already exist."""
-    known = await load_context(call)
+    known = call.known = await load_context(call)
     toolbox = elder_toolbox(call, settings, outbound)
     # Callers with a hidden number are not remembered, so they are not asked for a name.
     ask_name = call.elder_id is not None and not call.name
@@ -209,7 +210,7 @@ async def _say_when_quiet(
 
 def elder_toolbox(call: Call, settings: Settings, outbound: OutboundCalls) -> Toolbox:
     tools = [
-        weather_tool(),
+        weather_tool(call),
         explain_document_tool(call, settings),
         *phone_call_tools(call, outbound),
         *memory_tools(call),
@@ -218,7 +219,7 @@ def elder_toolbox(call: Call, settings: Settings, outbound: OutboundCalls) -> To
     if settings.search_api_key:
         tools.insert(0, web_search_tool(call, settings))
     if settings.google_maps_api_key:
-        tools = maps_tools(settings) + tools
+        tools = maps_tools(call, settings) + tools
     return Toolbox(call, tools)
 
 
@@ -263,6 +264,9 @@ def reminder(call: Call, outbound: OutboundCalls | None = None, can_search: bool
         if latest and not call.reacting_to_news
         else ""
     )
+    spelt = in_english_letters(latest)
+    if spelt != latest:
+        now += f'For names in your tools, their words in English letters are: "{spelt}" '
     ending = (
         "This call ends in less than a minute, and they have been told. Reply in one short "
         "sentence and start nothing new. "
@@ -270,8 +274,8 @@ def reminder(call: Call, outbound: OutboundCalls | None = None, can_search: bool
         else ""
     )
     look_up = (
-        "You can look up anything on the web, which they may call Google, even if you said before "
-        "that you cannot. If you do not have the answer yet, use the right tool now instead of "
+        "You can look up anything, even if you said before that you cannot. When they say Google, "
+        "use whichever tool fits best. If you do not have the answer yet, use it now instead of "
         "replying. Never offer to search, and never tell them to look it up themselves. "
         if can_search
         else "If a tool can answer, use it now instead of offering to. "
@@ -284,15 +288,22 @@ def reminder(call: Call, outbound: OutboundCalls | None = None, can_search: bool
         if call.elder_id and not call.name and not call.forget
         else ""
     )
+    # Someone who is still up means the evening that has just ended.
+    last_night = (
+        f'By "today" they may still mean {now_there - timedelta(days=1):%A, %d %B}. '
+        if now_there.hour < _STILL_UP_UNTIL
+        else ""
+    )
     return (
         f"In India it is now {now_there:%I:%M %p} on {now_there:%A, %d %B}, and tomorrow is "
-        f"{now_there + timedelta(days=1):%A, %d %B}. {tasks}{phone_call} {now}{ending}"
+        f"{now_there + timedelta(days=1):%A, %d %B}. {last_night}{tasks}{phone_call} {now}{ending}"
         f"{name}"
         f"{reply} If they doubt a fact, check it again with a tool instead of repeating it. If "
         "they may be in danger, unwell, or being cheated, use flag_emergency before you answer, "
         f"once. {look_up}When you reply, use one short sentence of at most 15 words, or two if you "
         "must. Give just what they asked, and stop: do not repeat their question, say their name, "
-        "or ask if they need anything else."
+        "or ask if they need anything else. Never estimate: a fare, price, time, score or road "
+        "that no tool gave you is not known, so say just that."
     ).strip()
 
 
