@@ -48,7 +48,9 @@ def cricket_tool(settings: Settings) -> Tool:
         matches = await _scores.get(settings.cricket_api_key.get_secret_value())
         wanted = "" if team.strip().lower() == "any" else team.strip().lower()
         if wanted:
-            matches = [match for match in matches if wanted in _about(match)]
+            # "India" is also in the name of many leagues, so look at the teams first.
+            playing = [match for match in matches if wanted in _teams(match)]
+            matches = playing or [match for match in matches if wanted in _about(match)]
         found = {
             meaning: [_describe(match) for match in _choose(matches, kind)]
             for kind, meaning in _KINDS.items()
@@ -78,8 +80,12 @@ def cricket_tool(settings: Settings) -> Tool:
     )
 
 
+def _teams(match: dict) -> str:
+    return f"{match.get('t1')} against {match.get('t2')}".lower()
+
+
 def _about(match: dict) -> str:
-    return " ".join(str(match.get(key) or "") for key in ("t1", "t2", "series")).lower()
+    return f"{_teams(match)} {match.get('series')}".lower()
 
 
 def _choose(matches: list[dict], kind: str) -> list[dict]:
@@ -95,7 +101,9 @@ def _describe(match: dict) -> str:
         " ".join(filter(None, (re.sub(r" \[.*\]", "", match.get(name) or ""), match.get(score))))
         for name, score in (("t1", "t1s"), ("t2", "t2s"))
     ]
-    parts = [" against ".join(teams), match.get("series"), match.get("status")]
+    # For coming matches it only repeats the time, in GMT.
+    status = "" if match.get("ms") == "fixture" else match.get("status")
+    parts = [" against ".join(teams), match.get("series"), status]
     return f"{_when(match.get('dateTimeGMT') or '')}: " + ", ".join(filter(None, parts))
 
 

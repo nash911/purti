@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from typing import Any
-from unicodedata import name
+from unicodedata import digit, name
 
 from purti_shared.db import ResilientStore
 from purti_shared.events import record_event
@@ -18,6 +18,7 @@ from purti_shared.models import CallEvent, EventType, Language, Speaker
 _ECHO_SECONDS = 15
 _ECHO_WORDS = 4
 _LOOKS_LIKE = 0.5  # "Mandya" and "Maddur" do, "Mumbai" and "male" do not.
+_NEARLY_THE_SAME = 0.8  # Such as "Delhi" and "Dehi".
 _MOST = 0.6  # Of the words in a quotation, since the model may not copy it exactly.
 
 
@@ -98,26 +99,40 @@ class Call:
         )
         return was_said(quote, said)
 
+    def said_digits(self, number: str) -> bool:
+        """Whether the elder read out this number, perhaps with pauses."""
+        said = [line["text"] for line in self.transcript if line["role"] != "agent"]
+        heard = "".join(
+            str(digit(char)) for char in " ".join([*said, self.hearing]) if char.isdecimal()
+        )
+        # Numbers written out as words cannot be compared.
+        return number in heard or len(heard) < len(number) / 2
+
     def has_come_up(self, name: str) -> bool:
         """Whether a name is in this conversation or in what Purti remembers, in any script."""
         # Kannada and Hindi add endings to a name, as in "Maddurinalli".
-        heard = [_loosely(word) for word in self._words()]
+        said = [self.known, self.hearing, *(line["text"] for line in self.transcript)]
+        heard = [_loosely(word) for word in _words(" ".join(said))]
         parts = [_loosely(word) for word in re.findall(r"\w+", name)]
         return any(len(part) > 1 and any(w.startswith(part) for w in heard) for part in parts)
 
     def heard_like(self, name: str) -> str:
-        """The word that a name was probably misread from, if one looks like it."""
-        name, best, word_for = name.lower(), _LOOKS_LIKE, ""
-        for word in self._words():
-            spelt = in_english_letters(word).lower()[: len(name)]
-            alike = SequenceMatcher(None, name, spelt, False).ratio()
-            if len(spelt) > 3 and alike >= best:
-                best, word_for = alike, word
-        return word_for
-
-    def _words(self) -> list[str]:
-        said = [self.known, self.hearing, *(line["text"] for line in self.transcript)]
-        return re.sub(r"[.,?!;:।]", " ", " ".join(said)).split()
+        """The word of the elder that a name was probably misread from, if one looks like it."""
+        name = name.lower()
+        earlier = [line["text"] for line in self.transcript if line["role"] != "agent"]
+        # What they have just said counts most. Purti's own words never do.
+        for said in (self.latest_words(), " ".join(earlier)):
+            best, word_for = _LOOKS_LIKE, ""
+            for word in _words(said):
+                spelt = in_english_letters(word).lower()[: len(name)]
+                alike = SequenceMatcher(None, name, spelt, False).ratio()
+                if len(spelt) > 3 and alike >= best:
+                    best, word_for = alike, word
+            if best >= _NEARLY_THE_SAME:
+                return ""  # Speech recognition lost a sound, and the model put it right.
+            if word_for:
+                return word_for
+        return ""
 
     def spoke(self, text: str) -> None:
         """Note what Purti said here, to recognise its echo on the other line."""
@@ -248,6 +263,10 @@ def in_english_letters(text: str) -> str:
         sound = re.sub(r"^([tdnl])\1", r"\1", sound)  # TTA is a single letter.
         letters.append(re.sub(r"([aeiou])\1", r"\1", sound))
     return "".join(letters)
+
+
+def _words(text: str) -> list[str]:
+    return re.sub(r"[.,?!;:।]", " ", text).split()
 
 
 def _loosely(word: str) -> str:

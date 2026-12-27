@@ -20,6 +20,12 @@ _WEATHER_URL = "https://api.open-meteo.com/v1/forecast"
 _AIR_URL = "https://airquality.googleapis.com/v1/currentConditions:lookup"
 _BAD_AIR = 100  # On the Indian scale, where 500 is the worst.
 _NEW_NAMES = {old: new for new, old in CITY_NAMES.items()}
+_INDIAN_REGIONS = set(
+    "india,andhra pradesh,arunachal pradesh,assam,bihar,chhattisgarh,delhi,goa,gujarat,haryana,"
+    "himachal pradesh,jammu and kashmir,jharkhand,karnataka,kerala,ladakh,madhya pradesh,"
+    "maharashtra,manipur,meghalaya,mizoram,nagaland,odisha,puducherry,punjab,rajasthan,sikkim,"
+    "tamil nadu,telangana,tripura,uttar pradesh,uttarakhand,west bengal".split(",")
+)
 # WMO weather codes: the first code of each group, and what the group means.
 _SKY = (
     (0, "clear"),
@@ -49,6 +55,11 @@ def weather_tool(call: Call, settings: Settings) -> Tool:
                     "nearest large town."
                 }
             place = max(places, key=lambda place: _likely(place, region))
+            if region.strip().lower() in _INDIAN_REGIONS and place.get("country_code") != "IN":
+                return {
+                    "error": f"There is no town called {town} in {region}. Read their words again "
+                    "and use the town they named, or ask which town they mean."
+                }
             response, air = await asyncio.gather(
                 client.get(
                     _WEATHER_URL,

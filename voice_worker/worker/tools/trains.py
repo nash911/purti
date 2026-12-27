@@ -15,6 +15,15 @@ from .registry import Result, Tool
 _INDIA = ZoneInfo("Asia/Kolkata")
 _URL = "https://api.railradar.in/v1"
 _MOST_TRAINS = 8
+# When trains of each part of the day leave.
+_PARTS_OF_DAY = {
+    "any": ("00:00", "24:00"),
+    "early morning": ("00:00", "06:00"),
+    "morning": ("05:00", "12:00"),
+    "afternoon": ("12:00", "16:00"),
+    "evening": ("16:00", "20:00"),
+    "night": ("19:00", "24:00"),
+}
 _ADVICE = (
     "From RailRadar, which is not run by the railways, so they should check the platform and any "
     "change at the station or on 139. Give only what they asked for."
@@ -50,7 +59,7 @@ def train_tools(call: Call, settings: Settings) -> list[Tool]:
             _stations[name] = max(found, key=lambda one: one.get("popularity") or 0)
         return _stations[name]
 
-    async def trains_between(start: str, destination: str, date: str) -> Result:
+    async def trains_between(start: str, destination: str, date: str, part_of_day: str) -> Result:
         for place in (start, destination):
             if problem := misheard_place(call, place):
                 return {"error": problem}
@@ -67,16 +76,21 @@ def train_tools(call: Call, settings: Settings) -> list[Tool]:
         trains = sorted(found["trains"], key=lambda train: train["from"]["departure"])
         if day == now.date():
             trains = [t for t in trains if t["from"]["departure"] > f"{now:%H:%M}"]
+        begins, ends = _PARTS_OF_DAY.get(part_of_day, _PARTS_OF_DAY["any"])
+        fitting = [train for train in trains if begins <= train["from"]["departure"] < ends]
+        other = f"None leave in the {part_of_day}. These leave at other times. "
+        note = other if trains and not fitting else ""
+        trains = fitting or trains
         return {
             "from": first["name"],
             "to": last["name"],
             "day": f"{day:%A %d %B}",
             "how_many": len(trains),
             "trains": [_describe(train) for train in _spread(trains)],
-            "advice": f"{_ADVICE} Suggest one or two that suit them, not the whole list.",
+            "advice": f"{note}{_ADVICE} Suggest one or two that suit them, not the whole list.",
         }
 
-    async def train_status(train: str, station_name: str) -> Result:
+    async def train_status(train: str, arriving_at: str) -> Result:
         number = re.sub(r"\D", "", train)
         try:
             if len(number) != 5:
@@ -104,8 +118,16 @@ def train_tools(call: Call, settings: Settings) -> list[Tool]:
             "changes": [str(change)[:200] for change in live.get("exceptions") or []],
             "advice": _ADVICE,
         }
-        if station_name.strip().lower() != "any":
-            result["at_their_station"] = _at_station(live.get("route", []), station_name, late)
+        route = live.get("route") or []
+        if arriving_at.strip().lower() == "any":  # Then the last station is the most useful.
+            arriving_at = route[-1]["stationName"] if route else ""
+        if arriving_at:
+            result["at_their_station"] = _at_station(route, arriving_at, late)
+        if live.get("status") == "not-started":
+            for key in ("started", "last_stop", "next_stop"):
+                del result[key]
+            result["status"] = "It has not left its first station yet."
+            result["how_late"] = "not known until it leaves"
         return result
 
     async def pnr_status(pnr: str) -> Result:
@@ -114,6 +136,11 @@ def train_tools(call: Call, settings: Settings) -> list[Tool]:
             return {
                 "error": f"A PNR has 10 digits, but this has {len(digits)}. Ask them to read it "
                 "again slowly."
+            }
+        if not call.said_digits(digits):
+            return {
+                "error": "Not looked up: they did not say these ten digits in this order. Never "
+                "add or change a digit. Ask them to read the whole number again slowly."
             }
         try:
             found = await ask(f"/pnr/{digits}")
@@ -145,22 +172,28 @@ def train_tools(call: Call, settings: Settings) -> list[Tool]:
                 "start": {"type": "string", "description": "Town or station, in English letters"},
                 "destination": {"type": "string", "description": "Town or station, the same way"},
                 "date": {"type": "string", "description": "The day they leave, as 2027-01-31"},
+                "part_of_day": {
+                    "type": "string",
+                    "enum": list(_PARTS_OF_DAY),
+                    "description": "When they want to leave, or any if they did not say",
+                },
             },
             slow=True,
         ),
         Tool(
             name="train_status",
             description="Where a train is right now, how late it is, and when it reaches a "
-            "station.",
+            "station. Its number or name is enough, so look at once.",
             run=train_status,
             parameters={
                 "train": {
                     "type": "string",
                     "description": "Its five digit number, or its name in English",
                 },
-                "station_name": {
+                "arriving_at": {
                     "type": "string",
-                    "description": "The station where they get on or meet someone, or any",
+                    "description": "The station they named, in English letters, or any if they "
+                    "named none. Do not ask",
                 },
             },
             slow=True,

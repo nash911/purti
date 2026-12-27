@@ -25,7 +25,11 @@ _INDIA = ZoneInfo("Asia/Kolkata")
 
 
 _WORDS_IN_A_NAME = 5
-_NOT_IN_A_NAME = {"name", "is", "called", "elder", "ಹೆಸರು", "नाम"}
+# The model often writes "Name is Asha", or repeats the elder's whole sentence.
+_AROUND_A_NAME = set(
+    "my name is the elder elder's their her his called i am nanna hesaru mera naam hai "
+    "ನನ್ನ ಹೆಸರು मेरा नाम है".split()
+)
 
 
 def as_name(text: str) -> str:
@@ -33,9 +37,9 @@ def as_name(text: str) -> str:
 
     It becomes part of the prompt, how Purti addresses them, and what places are told.
     """
-    name = " ".join(text.split())
-    words = name.lower().split()
-    if len(name) > 60 or len(words) > _WORDS_IN_A_NAME or not _NOT_IN_A_NAME.isdisjoint(words):
+    words = [word for word in text.split() if word.lower().strip(".,:।") not in _AROUND_A_NAME]
+    name = " ".join(words).rstrip(" ।")
+    if len(name) > 60 or len(words) > _WORDS_IN_A_NAME:
         return ""
     if not all(char in " .'’-\u200c\u200d" or category(char)[0] in "LM" for char in name):
         return ""

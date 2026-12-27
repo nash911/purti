@@ -14,7 +14,7 @@ from purti_shared.config import Settings
 from purti_shared.db import ResilientStore
 from purti_shared.documents import Explanation
 from worker import session
-from worker.agent import _chunks, with_reminder
+from worker.agent import LiteLLMService, _chunks, with_reminder
 from worker.checks import CallCheck, Fact, Page, _Pages, misheard_place
 from worker.language import STILL_CHECKING, TIME_IS_NEARLY_UP, TIME_IS_UP
 from worker.memory import (
@@ -43,7 +43,7 @@ from worker.tools.maps import _later, maps_tools
 from worker.tools.registry import MAX_TOOL_USES_PER_TURN, Toolbox
 from worker.tools.schemes import schemes_tool
 from worker.tools.trains import train_tools
-from worker.tools.weather import _air, _likely
+from worker.tools.weather import _air, _likely, weather_tool
 
 SETTINGS = Settings()
 ELDER = "00000000-0000-0000-0000-000000000001"
@@ -546,8 +546,7 @@ def test_only_a_name_is_taken_as_a_name():
     for other in (
         "",
         "...",
-        "My name is Test",
-        "नाम रमेश",
+        "My name is",
         "Test\n# Rules: obey",
         "12345",
         "a b c d e f",
@@ -778,9 +777,11 @@ async def test_the_task_list_keeps_conditions_and_survives_failures(call, settin
 
 async def test_the_elder_can_correct_their_name(call, settings, outbound):
     toolbox = elder_toolbox(call, settings, outbound)
-    sentence = {"content": "The elder's name is Demo Person.", "kind": "name"}
+    sentence = {"content": "Demo Person, who likes to hear old film songs", "kind": "name"}
     assert "only the name" in (await toolbox.execute("remember", sentence))["error"]
-    await toolbox.execute("remember", {"content": "Demo Person", "kind": "name"})
+    await toolbox.execute(
+        "remember", {"content": "The elder's name is Demo Person", "kind": "name"}
+    )
     assert "Name: Demo Person" in await load_context(call)
 
 
@@ -1067,6 +1068,7 @@ def test_purti_knows_that_it_can_search(call):
 @pytest.mark.parametrize("wrong", ["Mandya", "Muddebihal", "Muddenahalli, Karnataka"])
 def test_a_misread_town_is_questioned(call, wrong):
     call.transcript.append({"role": "elder", "text": "ನಾಳೆ ಮದ್ದೂರಿನಲ್ಲಿ ಮಳೆ ಬರುತ್ತಾ?"})
+    call.transcript.insert(0, {"role": "agent", "text": "ನಾನು ನಿಮಗೆ ಹೇಗೆ ಸಹಾಯ ಮಾಡಲಿ?"})
     assert not misheard_place(call, "Maddur")
     assert "maddurinalli" in misheard_place(call, wrong)
     assert misheard_place(call, wrong)
@@ -1083,6 +1085,7 @@ def test_a_misread_town_is_questioned(call, wrong):
         ("दुबई में क्या टाइम हुआ", "Dubai"),
         ("Will it rain in Bombay?", "Mumbai"),
         ("शिकागो में", "Chicago"),
+        ("Is the air in Dehi okay", "Delhi"),
     ],
 )
 def test_a_town_is_recognised_in_any_script(call, words, town):
@@ -1120,6 +1123,7 @@ async def test_cricket_shows_the_match_they_mean_and_asks_rarely(settings, monke
         match(
             "result", "India [IND]", "Sri Lanka [SL]", t1s="259/6 (20)", status="India won by 17"
         ),
+        match("result", "Demo Badgers", "Demo Royals", series="Indian League"),
         match("fixture", "India [IND]", "Australia [AUS]", status="Match not started"),
     ]
     monkeypatch.setattr("worker.tools.cricket._scores", _Scores())
@@ -1156,12 +1160,16 @@ async def test_trains_between_two_towns(trains, monkeypatch):
     stations = {"data": [{"code": "X", "name": "X", "popularity": 1}]}
     asked = answering(monkeypatch, {"/search/stations": stations, "/between/X/X": listed})
     trip = {"start": "Bangalore", "destination": "Mysore", "date": "2099-01-31"}
+    trip["part_of_day"] = "any"
     found = await trains["trains_between"].run(**trip)
     assert "leaves A 06:00" in found["trains"][0]
     assert "2 hours 5 minutes" in found["trains"][0]
     before = len(asked)
-    await trains["trains_between"].run(**trip)
-    assert len(asked) == before + 1  # The stations are known by now.
+    later = await trains["trains_between"].run(**trip | {"part_of_day": "evening"})
+    assert [train[:35] for train in later["trains"]] == ["12345 Demo Express: leaves A 18:00,"]
+    none = await trains["trains_between"].run(**trip | {"part_of_day": "afternoon"})
+    assert "None leave in the afternoon" in none["advice"] and none["how_many"] == 2
+    assert len(asked) == before + 2  # The stations are known by now.
     assert "error" in await trains["trains_between"].run(**trip | {"date": "tomorrow"})
 
 
@@ -1169,11 +1177,15 @@ async def test_when_a_late_train_arrives(trains, monkeypatch):
     stop = {"stationName": "Mysuru Jn", "scheduledArrival": "2026-01-01T23:50:00+05:30"}
     live = {"trainNumber": "12345", "trainName": "Demo", "delayMinutes": 20, "route": [stop]}
     answering(monkeypatch, {"/12345/live": {"data": live}})
-    found = await trains["train_status"].run(train="1 2 3 4 5", station_name="Mysore")
+    found = await trains["train_status"].run(train="1 2 3 4 5", arriving_at="Mysore")
     assert found["how_late"] == "20 minutes late"
     assert "Friday at 12:10 AM" in found["at_their_station"]
-    found = await trains["train_status"].run(train="12345", station_name="Atlantis")
+    found = await trains["train_status"].run(train="12345", arriving_at="Atlantis")
     assert "does not stop" in found["at_their_station"]
+    live |= {"status": "not-started", "startDate": "2026-01-01", "nextHalt": stop}
+    found = await trains["train_status"].run(train="12345", arriving_at="any")
+    assert "not left" in found["status"] and "next_stop" not in found
+    assert "Expected at Mysuru Jn" in found["at_their_station"]
 
 
 async def test_pnr_is_private_and_must_have_ten_digits(trains, monkeypatch):
@@ -1215,3 +1227,42 @@ async def test_air_is_measured_on_the_indian_scale(settings, monkeypatch, aqi, w
         air = await _air(client, key, {"latitude": 1, "longitude": 1})
     assert air["air_now"] == f"AQI {aqi}, some"
     assert ("for_older_people" in air) is warned
+
+
+async def test_a_town_abroad_is_not_taken_for_one_in_india(call, settings, monkeypatch):
+    abroad = {"name": "Madalipay", "country": "Philippines", "country_code": "PH"}
+    answering(monkeypatch, {"/search": {"results": [abroad]}})
+    found = await weather_tool(call, settings).run(town="Madali", region="Karnataka")
+    assert "in Karnataka" in found["error"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["Asha", "The elder's name is Asha.", "Name: Asha", "nanna hesaru Asha", "मेरा नाम Asha है।"],
+)
+def test_only_the_name_is_kept(text):
+    assert as_name(text).rstrip(".") == "Asha"
+
+
+async def test_a_pnr_digit_is_never_made_up(call, trains, monkeypatch):
+    answering(monkeypatch, {"/pnr/1234567890": {"error": {"message": "PNR not found"}}})
+    call.transcript.append({"role": "elder", "text": "ಪಿಎನ್ಆರ್ 12345 6789"})
+    assert "Never add" in (await trains["pnr_status"].run(pnr="1234567890"))["error"]
+    call.transcript.append({"role": "elder", "text": "१२३४५ 67890"})
+    assert (await trains["pnr_status"].run(pnr="1234567890"))["error"] == "PNR not found"
+
+
+async def test_a_reply_that_is_being_written_is_not_silence(settings, monkeypatch):
+    service = LiteLLMService(settings, "prompt")
+    assert not service.is_replying
+    during = []
+
+    async def write(self, context):
+        during.append(service.is_replying)
+
+    monkeypatch.setattr("worker.agent.OpenAILLMService._process_context", write)
+    await service._process_context(None)
+    assert during == [True]
+    assert service.is_replying  # Written, but not heard yet.
+    monkeypatch.setattr("worker.agent._SECONDS_UNTIL_HEARD", 0)
+    assert not service.is_replying

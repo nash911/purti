@@ -284,6 +284,8 @@ def reminder(call: Call, outbound: OutboundCalls | None = None, can_search: bool
         "You can look up anything, even if you said before that you cannot. When they say Google, "
         "use whichever tool fits best. If you do not have the answer yet, use it now instead of "
         "replying. Never offer to search, and never tell them to look it up themselves. "
+        "Do not ask for a detail first if the usual choice is clear or the tool can do without "
+        "it: answer for that, and they will say if they meant something else. "
         if can_search
         else "If a tool can answer, use it now instead of offering to. "
     )
@@ -310,7 +312,9 @@ def reminder(call: Call, outbound: OutboundCalls | None = None, can_search: bool
         f"once. {look_up}When you reply, use one short sentence of at most 15 words, or two if you "
         "must. Give just what they asked, and stop: do not repeat their question, say their name, "
         "or ask if they need anything else. Never estimate: a fare, price, time, score or road "
-        "that no tool gave you is not known, so say just that."
+        "that no tool gave you is not known, so say just that. "
+        # The model does what comes last most reliably. Further up, it often asked for details.
+        "If a tool can find this out, call it now, without words and without asking anything first."
     ).strip()
 
 
@@ -745,7 +749,8 @@ async def _converse(
         quiet_since = None
         loop = asyncio.get_running_loop()
         while quiet_since is None or loop.time() - quiet_since < _QUIET_SECONDS:
-            if their_turn or parts.speaking.agent_is_speaking or toolbox.running:
+            replying = isinstance(llm, LiteLLMService) and llm.is_replying
+            if their_turn or replying or parts.speaking.agent_is_speaking or toolbox.running:
                 quiet_since = None
             else:
                 quiet_since = quiet_since or loop.time()

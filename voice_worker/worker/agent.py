@@ -2,6 +2,7 @@
 
 import inspect
 import logging
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
@@ -16,6 +17,9 @@ from purti_shared.llm import stream_chat
 logger = logging.getLogger(__name__)
 
 _TRIES = 2
+
+
+_SECONDS_UNTIL_HEARD = 1.5  # A written reply still has to be turned into speech.
 
 
 class LiteLLMService(OpenAILLMService):
@@ -45,6 +49,22 @@ class LiteLLMService(OpenAILLMService):
         self._quick_settings = settings.model_copy(update={"litellm_reasoning_effort": None})
         self._reminder = reminder
         self._has_time_to_think = has_time_to_think
+        self._replies_underway = 0
+        self._replied_at = -_SECONDS_UNTIL_HEARD
+
+    @property
+    def is_replying(self) -> bool:
+        """Whether a reply is being written, or was just written and is about to be heard."""
+        since = time.monotonic() - self._replied_at
+        return self._replies_underway > 0 or since < _SECONDS_UNTIL_HEARD
+
+    async def _process_context(self, context: LLMContext) -> None:
+        self._replies_underway += 1
+        try:
+            await super()._process_context(context)
+        finally:
+            self._replies_underway -= 1
+            self._replied_at = time.monotonic()
 
     async def get_chat_completions(self, context: LLMContext):
         params = await self.get_llm_adapter().get_llm_invocation_params(
