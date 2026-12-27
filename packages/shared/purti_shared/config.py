@@ -32,18 +32,19 @@ class Settings(BaseSettings):
     sarvam_api_key: SecretStr | None = None
     sarvam_stt_model: str = "saaras:v4"
     sarvam_tts_model: str = "bulbul:v4-flash"
-    sarvam_tts_speaker_kn: str = "chaitra_kn_conversation"
-    sarvam_tts_speaker_hi: str = "shalini_hi_companion"
-    sarvam_tts_speaker_en_in: str = "shalini_en_companion"
+    sarvam_tts_speaker_kn: str = "simran_enhi_companion"
+    sarvam_tts_speaker_hi: str = "simran_enhi_companion"
+    sarvam_tts_speaker_en_in: str = "simran_enhi_companion"
     sarvam_translate_model: str = "sarvam-translate:v1"
     litellm_model: str = "sarvam/sarvam-105b"
     litellm_fallback_model: str | None = "sarvam/sarvam-105b-conversations"
     # Fills in structured answers far more reliably than sarvam-105b (10 of 10 against 9 of 10
     # with a JSON schema), and three times as fast.
     litellm_structured_model: str = "sarvam/sarvam-105b-conversations"
-    # Unset turns reasoning off, which makes replies start about four times sooner.
+    # Used only while nobody is waiting for an answer, to plan the next step after news such as a
+    # finished phone call. Replies to people never use it: it makes them start seconds later.
     litellm_reasoning_effort: Literal["low", "medium", "high"] | None = None
-    tts_pace: float = Field(default=0.9, ge=0.5, le=2.0)
+    tts_pace: float = Field(default=0.95, ge=0.5, le=2.0)
 
     twilio_account_sid: str | None = None
     twilio_auth_token: SecretStr | None = None
@@ -65,8 +66,10 @@ class Settings(BaseSettings):
     max_concurrent_calls: int = Field(default=20, ge=1)
     max_call_seconds: int = Field(default=30 * 60, ge=120)
 
-    # Seniors pause mid-sentence, so wait this long before ending their turn.
-    end_of_turn_silence_ms: int = Field(default=2500, ge=500, le=5000)
+    # How long an elder may be silent before Purti replies. Seniors pause mid-sentence, so it
+    # waits longer when the sentence sounds unfinished.
+    finished_pause_ms: int = Field(default=1000, ge=300, le=5000)
+    unfinished_pause_ms: int = Field(default=2000, ge=300, le=5000)
 
     @property
     def is_production(self) -> bool:

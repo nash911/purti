@@ -14,11 +14,36 @@ from typing import Literal
 from pydantic import BaseModel
 
 from purti_shared.config import Settings
-from purti_shared.llm import chat_json
+from purti_shared.documents import LANGUAGE_NAMES
+from purti_shared.llm import chat, chat_json
+from purti_shared.models import Language
+
+from .language import may_ask_for_a_language
+from .state import was_said
 
 logger = logging.getLogger(__name__)
 
 _SECONDS = 6
+_SECONDS_FOR_A_LINE = 3
+_TOKENS_FOR_A_LINE = 60
+_WORDS_THAT_SHOW_A_LANGUAGE = 4
+_HEARD_AS = (
+    "Speech recognition wrote down what someone in India said to Purti on the phone. It was set to "
+    "{language}, so it wrote every sound in {language} letters, even if they spoke another "
+    "language. Sound the words out."
+)
+_SPOKEN = (
+    "Which language are they really? Indians mix English nouns such as doctor, office or "
+    "appointment into Kannada and Hindi: then the verbs and small words show the language.\n"
+    "Reply with exactly one line: two or three of their own verbs or small words, copied and not "
+    "translated, then a vertical bar, then Kannada, Hindi, English or Unclear.\n"
+    "Examples:\nbeku, ide | Kannada\nchahiye, hai | Hindi\ncan, you, is | English"
+)
+_WISH = (
+    "They name a language. Do they ask Purti to talk to them in it from now on? Wanting a "
+    "newspaper, a film, a class, a teacher or a letter is something else. Reply with exactly one "
+    "word: Kannada, Hindi or English if they ask for it, otherwise No."
+)
 _COMMON_IN_NAMES = set(
     "the of and hotel restaurant cafe bakery sweets shop store stores hospital clinic medical "
     "centre center central city public general government library park school college bank office "
@@ -208,6 +233,42 @@ def _mentions(text: str, place: str) -> bool:
     names = {word for word in re.findall(r"\w+", place.lower()) if len(word) > 3}
     both = {name for pair in CITY_NAMES.items() for name in pair if set(pair) & names}
     return any(name in text for name in (names | both) - {"india"} - _COMMON_IN_NAMES)
+
+
+async def spoken_language(settings: Settings, text: str, heard_as: Language) -> Language | None:
+    """The language someone is speaking or asks for, or None if it is not clear."""
+    languages = {name: language for language, name in LANGUAGE_NAMES.items()}
+    about = _HEARD_AS.format(language=LANGUAGE_NAMES[heard_as])
+    if may_ask_for_a_language(text):
+        wish = await _ask_for_a_line(settings, f"{about} {_WISH}", text)
+        if language := languages.get(wish.strip(" .")):
+            return language
+    # A few words such as "OK, thank you" do not show which language someone is using.
+    if len(text.split()) < _WORDS_THAT_SHOW_A_LANGUAGE:
+        return None
+    answer = await _ask_for_a_line(settings, f"{about} {_SPOKEN}", text)
+    evidence, _, name = answer.rpartition("|")
+    # The model sometimes translates the sentence, and then names the language of its translation.
+    return languages.get(name.strip(" .")) if was_said(evidence, [text]) else None
+
+
+async def _ask_for_a_line(settings: Settings, prompt: str, text: str) -> str:
+    """Like `_ask`, but for one short line, which is quicker than a structured answer."""
+    quick = settings.model_copy(
+        update={
+            "litellm_model": settings.litellm_structured_model,
+            "litellm_reasoning_effort": None,
+            "litellm_fallback_model": None,
+        }
+    )
+    messages = [{"role": "system", "content": prompt}, {"role": "user", "content": text}]
+    try:
+        async with asyncio.timeout(_SECONDS_FOR_A_LINE):
+            reply = await chat(quick, messages, max_tokens=_TOKENS_FOR_A_LINE, temperature=0)
+    except Exception as error:
+        logger.warning("A quick check did not work: %s", type(error).__name__)
+        return ""
+    return reply.strip().partition("\n")[0]
 
 
 async def check_call(settings: Settings, transcript: list[dict[str, str]]) -> CallCheck | None:

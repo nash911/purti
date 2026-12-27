@@ -44,9 +44,13 @@ class Call:
     last_heard: float = 0.0  # When the other person last spoke, on the monotonic clock.
     other_line: "Call | None" = None  # The call that runs alongside this one.
     nudged_at: float = -1.0  # `last_heard` when Purti was last reminded of a promise.
+    # What they have just said, before it is certain that they have finished.
+    hearing: str = ""
     news_came: bool = False  # Whether Purti is reacting to news, and not to the other person.
     ending: bool = False  # Time is nearly up, so nothing new should be started.
-    follow: Callable[[Language], None] | None = None  # Switches the language being listened for.
+    follow: Callable[[Language], Awaitable[None]] | None = (
+        None  # Switches the language being listened for.
+    )
     _said: list[tuple[float, str]] = field(default_factory=list)
     _saves: set[asyncio.Task] = field(default_factory=set)
 
@@ -56,12 +60,16 @@ class Call:
             self.indian_language = language
 
     @property
+    def reacting_to_news(self) -> bool:
+        return self.news_came and not self.hearing
+
+    @property
     def someone_spoke(self) -> bool:
         return any(line["role"] != "agent" for line in self.transcript)
 
     def latest_words(self) -> str:
         """What the elder said since Purti last spoke to them, or just before that."""
-        lines: list[str] = []
+        lines = [self.hearing] if self.hearing else []
         for line in reversed(self.transcript):
             if line["role"] != "agent":
                 lines.insert(0, line["text"])
@@ -74,13 +82,12 @@ class Call:
         said = (
             [self.latest_words()]
             if just_now
-            else [line["text"] for line in self.transcript if line["role"] != "agent"]
+            else [
+                self.hearing,
+                *(line["text"] for line in self.transcript if line["role"] != "agent"),
+            ]
         )
-        heard = {_bare(word) for text in said for word in text.split()}
-        words = [_bare(word) for word in quote.split()]
-        # Very short words, such as "I am", are in almost everything people say.
-        words = [word for word in words if len(word) > 1] or words
-        return bool(words) and sum(word in heard for word in words) >= _MOST * len(words)
+        return was_said(quote, said)
 
     def spoke(self, text: str) -> None:
         """Note what Purti said here, to recognise its echo on the other line."""
@@ -165,6 +172,25 @@ _CONSONANTS = dict(
 )
 
 
+def was_said(quote: str, said: list[str]) -> bool:
+    """Whether most of the words in a quotation were heard. The spelling and script may differ."""
+    heard = {_bare(word) for text in said for word in text.split()}
+    words = [_bare(word) for word in quote.replace(",", " ").split()]
+    # Very short words, such as "I am", are in almost everything people say.
+    words = [word for word in words if len(_sounds(word)) > 1] or words
+    return bool(words) and sum(word in heard for word in words) >= _MOST * len(words)
+
+
+# English spellings, as Kannada and Hindi write the same sounds.
+_SAME_SOUNDS = (
+    (r"c(?!h)|q", "k"),
+    ("x", "ks"),
+    ("z", "j"),
+    ("ph|f", "p"),
+    ("wh|w", "v"),
+)
+
+
 def _has_consonant(word: str) -> bool:
     return bool(_sounds(word))
 
@@ -175,6 +201,8 @@ def _bare(word: str) -> str:
 
 def _sounds(word: str) -> str:
     word = re.sub(r"[.,?!;:।]", "", word).lower()
+    for spelling, sound in _SAME_SOUNDS:
+        word = re.sub(spelling, sound, word)
     letters = []
     for letter in word:
         code = ord(letter)
@@ -183,5 +211,5 @@ def _sounds(word: str) -> str:
                 offset = code - start
                 letter = "n" if offset == 0x02 else _CONSONANTS.get(offset, "")
         letters.append(letter)
-    sounds = re.sub(r"[aeiou\W]|(?<=[bcdgjkpst])h", "", "".join(letters))
+    sounds = re.sub(r"[aeiou\W]|(?<=[bcdgjkpst])h|(?<=[b-df-hj-np-tv-xz])y", "", "".join(letters))
     return re.sub(r"(.)\1+", r"\1", sounds)

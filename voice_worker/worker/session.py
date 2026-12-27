@@ -29,7 +29,7 @@ from purti_shared.llm import chat
 from purti_shared.models import EventType, Language, Speaker
 
 from .agent import LiteLLMService
-from .checks import check_call, unkept_promise
+from .checks import check_call, spoken_language, unkept_promise
 from .language import (
     ARE_YOU_THERE,
     GREETINGS,
@@ -41,7 +41,7 @@ from .language import (
 )
 from .memory import load_context, save_takeaways, write_greeting
 from .outbound import Errand, OutboundCall, OutboundCalls
-from .pipeline import AudioFormat, CallPipeline, build_pipeline
+from .pipeline import AudioFormat, CallPipeline, Pauses, build_pipeline
 from .state import Call
 from .tasks import update_tasks
 from .tools.documents import explain_document_tool
@@ -65,7 +65,8 @@ _SILENT_SECONDS = 12
 _SILENT_SECONDS_AFTER_SPEAKING = 40  # They may be looking something up.
 _TIMES_TO_ASK_IF_THERE = 2
 # People answering a business call reply faster than an elder who is thinking.
-_THIRD_PARTY_SILENCE_MS = 1000
+_THIRD_PARTY_PAUSES = Pauses(finished=0.6, unfinished=1.5)
+_LANGUAGE_CHECK_SECONDS = 0.5  # Longer than the pause itself. If it is slow, do not wait.
 # After this many answers, an errand should be wrapping up.
 _MANY_ANSWERS = 8
 _ENOUGH_ANSWERS = 20
@@ -122,7 +123,10 @@ async def run_elder_call(
             toolbox,
             llm
             or LiteLLMService(
-                settings, elder_prompt(known, toolbox), lambda: reminder(call, outbound)
+                settings,
+                elder_prompt(known, toolbox),
+                lambda: reminder(call, outbound),
+                has_time_to_think=lambda: call.reacting_to_news,
             ),
             ELDER,
             greet,
@@ -223,9 +227,8 @@ def reminder(call: Call, outbound: OutboundCalls | None = None) -> str:
     if call.language == "en-IN" and call.indian_language:
         home = LANGUAGE_NAMES[call.indian_language]
         reply = (
-            f"Reply in English. But reply in {home} if they ask for it, if their words are really "
-            f"{home} written in English letters, or if they were clearly reading a letter aloud: "
-            f"then use explain_document with {call.indian_language}."
+            f"Reply in English. But if they were clearly reading a letter aloud, reply in {home}: "
+            f"use explain_document with {call.indian_language}."
         )
     else:
         reply = f"Reply in {language}."
@@ -240,7 +243,7 @@ def reminder(call: Call, outbound: OutboundCalls | None = None) -> str:
     now = (
         f'Their latest words are: "{latest}" Reply to exactly these. If they are about something '
         "new, leave the earlier wishes alone, and do not repeat what you have already told them. "
-        if latest and not call.news_came
+        if latest and not call.reacting_to_news
         else ""
     )
     ending = (
@@ -305,7 +308,7 @@ async def run_outbound_call(
             llm,
             THIRD_PARTY,
             speak_first,
-            silence_ms=_THIRD_PARTY_SILENCE_MS,
+            pauses=_THIRD_PARTY_PAUSES,
         )
     finally:
         for watcher in watchers:
@@ -480,7 +483,7 @@ def _outbound_tools(
         if language != call.language:
             call.heard(language)
             if call.follow:
-                call.follow(language)
+                await call.follow(language)
         return {"spoken": True, "say": words}
 
     async def press_keys(keys: str) -> Result:
@@ -633,7 +636,7 @@ async def _converse(
     llm: FrameProcessor,
     roles: Roles,
     start: Starter,
-    silence_ms: int | None = None,
+    pauses: Pauses | None = None,
     after_reply: Callable[[], Coroutine[Any, Any, None]] | None = None,
 ) -> None:
     parts = build_pipeline(
@@ -643,11 +646,12 @@ async def _converse(
         audio=audio,
         language=call.language,
         tools=toolbox.schema,
-        silence_ms=silence_ms,
+        pauses=pauses,
     )
     worker = parts.worker
     parts.language.clean = call.without_echo
     said_one_moment = False
+    language_check: asyncio.Task[None] | None = None
     # From when the other person starts speaking until Purti has started to reply.
     their_turn = False
 
@@ -709,7 +713,29 @@ async def _converse(
         if not their_turn and not parts.speaking.agent_is_speaking:
             await worker.queue_frame(TTSSpeakFrame(phrases[call.language]))
 
+    def on_words(text: str) -> None:
+        nonlocal language_check
+        call.hearing = text
+        if language_check:
+            language_check.cancel()
+            language_check = None
+        if not parts.language.locked():
+            language_check = asyncio.create_task(follow_language(text))
+
+    async def follow_language(text: str) -> None:
+        """They seldom change language, so Purti prepares a reply before this is known."""
+        language = await spoken_language(settings, text, parts.language.language)
+        if language and language != parts.language.language:
+            call.heard(language)
+            await parts.language.follow(language)
+            await parts.turn_end.prepare_again()
+
+    async def language_is_known() -> None:
+        if language_check:
+            await asyncio.wait({language_check}, timeout=_LANGUAGE_CHECK_SECONDS)
+
     call.notify, call.say, call.quiet = notify, say, quiet
+    parts.turn_end.on_words, parts.turn_end.settled = on_words, language_is_known
     if isinstance(llm, LiteLLMService):
         for name in toolbox.names:
             llm.register_function(name, run_tool)
@@ -737,6 +763,7 @@ async def _converse(
     @parts.aggregators.user().event_handler("on_user_turn_stopped")
     async def on_user_turn(_aggregator, _strategy, message) -> None:
         nonlocal said_one_moment, their_turn
+        call.hearing = ""
         if not message.content.strip():
             their_turn = False  # Only a noise, so do not wait for a reply to it.
             return
@@ -786,6 +813,8 @@ async def _converse(
         await runner.run()
         status = "completed"
     finally:
+        if language_check:
+            language_check.cancel()
         call.notify = call.say = call.quiet = None
         call.record("call_ended", "system")
         await call.finish_saving()

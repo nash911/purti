@@ -10,12 +10,15 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
+    STTUpdateSettingsFrame,
     TranscriptionFrame,
     TTSSpeakFrame,
     TTSUpdateSettingsFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.services.sarvam.stt import SarvamRealtimeSTTService
 from pipecat.services.sarvam.tts import SarvamTTSService
+from pipecat.transcriptions.language import Language as SpeechLanguage
 
 from purti_shared.config import Settings
 from purti_shared.models import Language
@@ -63,9 +66,13 @@ _KANNADA = re.compile(r"[\u0C80-\u0CFF]")
 _DEVANAGARI = re.compile(r"[\u0900-\u0963\u0966-\u097F]")  # Without the shared danda marks.
 _LATIN = re.compile(r"[A-Za-z]")
 _LATIN_LETTERS_NEEDED = 12
-_WORDS_TO_SWITCH = 6
 _LANGUAGE_NAME = re.compile(
     r"english|hindi|kannada|ಇಂಗ್ಲಿಷ್|ಇಂಗ್ಲೀಷ್|ಹಿಂದಿ|ಕನ್ನಡ|अंग्रेज़ी|अंग्रेजी|इंग्लिश|हिंदी|हिन्दी|कन्नड़", re.I
+)
+_SPEAKING = re.compile(
+    r"speak|talk|tell|say|reply|answer|maat|hel|baat|bol|bata"
+    r"|ಮಾತ|ಹೇಳ|ಸ್ಪೀಕ್|ಟಾಕ್|ಟೆಲ್|बात|बोल|बता|स्पीक|टॉक|टेल",
+    re.I,
 )
 # Replies in Kannada or Hindi can start with English words such as "Local Tours company".
 _LABEL = re.compile(r"^\s*\[[^\]]*\]\s*")
@@ -84,18 +91,16 @@ def language_of(text: str, *, complete: bool = True) -> Language | None:
 
 
 class LanguageFollower(FrameProcessor):
-    """Sits after speech recognition and notes which language the other person is speaking.
+    """Sits after speech recognition and tells it which language to listen for.
 
-    One misheard phrase must not change the language of the whole conversation, so after the
-    first words it takes a longer sentence, or two in a row, to switch.
+    Saaras can detect the language itself, but it takes short Kannada and Hindi sentences for
+    English. So it is told the language, and `spoken_language` notices when that changes.
     """
 
     def __init__(self, language: Language):
         super().__init__()
         self.language = language
-        self._settled = False
-        self._maybe: Language | None = None
-        # Set by the call: whether to ignore other languages, and how to remove echoes.
+        # Set by the call: whether to stay with this language, and how to remove echoes.
         self.locked: Callable[[], bool] = lambda: False
         self.clean: Callable[[str], str] = lambda text: text
 
@@ -103,36 +108,21 @@ class LanguageFollower(FrameProcessor):
         await super().process_frame(frame, direction)
         if isinstance(frame, TranscriptionFrame):
             frame.text = self.clean(frame.text)
-            spoken = str(frame.language)
             if not frame.text:
                 return
-            if self.locked() and self._settled and spoken != self.language:
-                return  # Someone else in the room, while this person is on hold.
-            if spoken in SUPPORTED:
-                self._hear(spoken, frame.text)
         await self.push_frame(frame, direction)
 
-    def follow(self, language: Language) -> None:
-        """The agent has understood which language they want, even if they said it in another."""
-        self.language, self._settled, self._maybe = language, True, None
-
-    def _hear(self, language: Language, text: str) -> None:
-        words = len(text.split())
-        # One word such as "OK" or "hello" does not show which language someone is using.
-        if words < 2:
-            return
+    async def follow(self, language: Language) -> None:
         if language == self.language:
-            self._maybe = None
-        elif (
-            not self._settled
-            or words >= _WORDS_TO_SWITCH
-            or language == self._maybe
-            or _LANGUAGE_NAME.search(text)
-        ):
-            self.language, self._maybe = language, None
-        else:
-            self._maybe = language
-        self._settled = True
+            return
+        self.language = language
+        change = SarvamRealtimeSTTService.Settings(language=SpeechLanguage(language))
+        await self.push_frame(STTUpdateSettingsFrame(delta=change), FrameDirection.UPSTREAM)
+
+
+def may_ask_for_a_language(text: str) -> bool:
+    """Whether someone names a language and speaking, as in "talk to me in Hindi"."""
+    return bool(_LANGUAGE_NAME.search(text) and _SPEAKING.search(text))
 
 
 class VoiceFollower(FrameProcessor):

@@ -23,12 +23,20 @@ Official notices, clinic calls and travel checks get put off because apps and En
 
 | Product | Used for |
 |---|---|
-| Saaras (`saaras:v4`) | Recognising speech live, and detecting its language |
+| Saaras (`saaras:v4`) | Recognising speech live |
 | Sarvam 105B (`sarvam-105b`, through LiteLLM) | Deciding what to say and which tools to use |
-| Bulbul (`bulbul:v4-flash`) | Speaking, with a separate voice for each language |
+| Bulbul (`bulbul:v4-flash`) | Speaking, with one voice in all three languages |
 | Sarvam Translate (`sarvam-translate:v1`) | Translating official notices |
 
 Browser and phone calls run through the same pipeline: caller → Saaras → Sarvam 105B → Bulbul → caller. Purti follows the caller between Kannada, Hindi and English during a call, waits through pauses, and stops when interrupted.
+
+**Quick, but not hasty** (`voice_worker/worker/turns.py`). A long silence after every sentence would make Purti slow, and a short one would cut off elders who pause to think:
+
+- **Pauses:** a small local model listens to how a sentence ends. Purti waits 1 second after one that sounds finished, and 2 after one that does not.
+- **Early replies:** Purti prepares its reply during the pause, and drops it if the caller carries on.
+- **Language:** a quick check notices when the caller changes language, and tells Saaras which one to listen for. This is more accurate than automatic detection, which often took short Kannada and Hindi sentences for English.
+- **Thinking:** the model reasons at length only while nobody is waiting, such as after a phone call has ended.
+- **Interruptions:** words stop Purti, but a cough or a "hmm" does not.
 
 **There is no list of supported tasks.** The agent gets principles (`voice_worker/worker/prompts/`) and a few general tools (`voice_worker/worker/tools/`) that it combines as needed. Some rules are enforced in code, not left to the model:
 

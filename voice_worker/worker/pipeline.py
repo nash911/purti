@@ -2,10 +2,17 @@
 
 from dataclasses import dataclass
 
+import numpy as np
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams
-from pipecat.frames.frames import BotStartedSpeakingFrame, BotStoppedSpeakingFrame, Frame
+from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
+    Frame,
+    TTSAudioRawFrame,
+)
 from pipecat.observers.user_bot_latency_observer import UserBotLatencyObserver
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
@@ -17,19 +24,21 @@ from pipecat.processors.aggregators.llm_response_universal import (
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.sarvam.stt import SarvamRealtimeSTTService
 from pipecat.services.sarvam.tts import SarvamTTSService
+from pipecat.transcriptions.language import Language as SpeechLanguage
 from pipecat.transports.base_transport import BaseTransport
-from pipecat.turns.user_start import VADUserTurnStartStrategy
-from pipecat.turns.user_turn_strategies import (
-    MergeMode,
-    UserTurnStrategies,
-    UserTurnStrategiesParams,
-)
+from pipecat.turns.user_turn_strategies import UserTurnStrategies
 
 from purti_shared.config import Settings
 from purti_shared.models import Language
 from purti_shared.sarvam_speech import speaker_for
 
 from .language import LanguageFollower, VoiceFollower
+from .turns import TurnEnd, TurnStart
+
+# Saaras writes down each phrase after this much silence. `TurnEnd` decides when it is their turn
+# to be answered, so this only affects how soon the words are known.
+_PHRASE_SILENCE_MS = 300
+_LONGEST_SILENCE = 0.6
 
 
 @dataclass(frozen=True)
@@ -43,16 +52,24 @@ BROWSER_AUDIO = AudioFormat(input_rate=16000, output_rate=24000)
 PHONE_AUDIO = AudioFormat(input_rate=8000, output_rate=8000)
 
 
+@dataclass(frozen=True)
+class Pauses:
+    """Seconds of silence before a reply, by how the last sentence sounded."""
+
+    finished: float
+    unfinished: float
+
+
 def build_stt(
-    settings: Settings, audio: AudioFormat, silence_ms: int | None = None
+    settings: Settings, audio: AudioFormat, language: Language
 ) -> SarvamRealtimeSTTService:
     return SarvamRealtimeSTTService(
         api_key=_sarvam_key(settings),
         sample_rate=audio.input_rate,
         settings=SarvamRealtimeSTTService.Settings(
             model=settings.sarvam_stt_model,
-            language=None,  # Detect it for each utterance, so elders can switch languages.
-            silence_duration_ms=silence_ms or settings.end_of_turn_silence_ms,
+            language=SpeechLanguage(language),
+            silence_duration_ms=_PHRASE_SILENCE_MS,
         ),
     )
 
@@ -69,6 +86,35 @@ def build_tts(settings: Settings, audio: AudioFormat, language: Language) -> Sar
             pace=settings.tts_pace,
         ),
     )
+
+
+class SilenceTrimmer(FrameProcessor):
+    """Shortens long silences in Purti's speech.
+
+    Bulbul sometimes ends a reply with many seconds of silence. Purti would seem to be speaking
+    all that time, and the next reply would have to wait.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._silent = 0  # Samples of silence at the end of the audio so far.
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        if isinstance(frame, TTSAudioRawFrame):
+            samples = np.frombuffer(frame.audio, dtype=np.int16)
+            if samples.size:
+                places = np.arange(samples.size)
+                last_sound = np.maximum.accumulate(np.where(samples, places, -1 - self._silent))
+                silence = places - last_sound
+                self._silent = int(silence[-1])
+                kept = samples[silence <= _LONGEST_SILENCE * frame.sample_rate]
+                if not kept.size:
+                    return
+                if kept.size < samples.size:
+                    frame.audio = kept.tobytes()
+                    frame.num_frames = kept.size
+        await self.push_frame(frame, direction)
 
 
 class SpeakingMonitor(FrameProcessor):
@@ -95,6 +141,7 @@ class CallPipeline:
     voice: VoiceFollower
     speaking: SpeakingMonitor
     latency: UserBotLatencyObserver
+    turn_end: TurnEnd
 
 
 def build_pipeline(
@@ -105,20 +152,21 @@ def build_pipeline(
     audio: AudioFormat,
     language: Language,
     tools: ToolsSchema | None = None,
-    silence_ms: int | None = None,
+    pauses: Pauses | None = None,
 ) -> CallPipeline:
     """Assemble one call's pipeline."""
-    # Saaras decides when a turn ends. Local voice detection also starts turns, because it
-    # notices an interruption sooner.
+    pauses = pauses or Pauses(
+        settings.finished_pause_ms / 1000, settings.unfinished_pause_ms / 1000
+    )
+    turn_end = TurnEnd(
+        LocalSmartTurnAnalyzerV3(), finished=pauses.finished, unfinished=pauses.unfinished
+    )
     aggregators = LLMContextAggregatorPair(
         LLMContext(tools=tools) if tools else LLMContext(),
         user_params=LLMUserAggregatorParams(
             # The default volume threshold is slow to notice quiet speakers.
             vad_analyzer=SileroVADAnalyzer(params=VADParams(min_volume=0.4)),
-            user_turn_strategies=UserTurnStrategies(start=[VADUserTurnStartStrategy()]),
-            user_turn_strategies_params=UserTurnStrategiesParams(
-                start_merge_mode=MergeMode.EXTEND, stop_merge_mode=MergeMode.EXTEND
-            ),
+            user_turn_strategies=UserTurnStrategies(start=[TurnStart()], stop=[turn_end]),
         ),
     )
     follower = LanguageFollower(language)
@@ -128,12 +176,13 @@ def build_pipeline(
     pipeline = Pipeline(
         [
             transport.input(),
-            build_stt(settings, audio, silence_ms),
+            build_stt(settings, audio, language),
             follower,
             aggregators.user(),
             llm,
             voice,
             build_tts(settings, audio, language),
+            SilenceTrimmer(),
             speaking,
             transport.output(),
             aggregators.assistant(),
@@ -147,7 +196,7 @@ def build_pipeline(
         observers=[latency],
         enable_rtvi=False,
     )
-    return CallPipeline(worker, aggregators, follower, voice, speaking, latency)
+    return CallPipeline(worker, aggregators, follower, voice, speaking, latency, turn_end)
 
 
 def _sarvam_key(settings: Settings) -> str:

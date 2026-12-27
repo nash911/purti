@@ -9,18 +9,28 @@ from pipecat.frames.frames import (
     LLMFullResponseStartFrame,
     LLMTextFrame,
     TranscriptionFrame,
+    TTSAudioRawFrame,
     TTSUpdateSettingsFrame,
 )
 from pipecat.processors.filters.identity_filter import IdentityFilter
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.tests.utils import run_test
 from pipecat.transports.base_transport import BaseTransport
 
 from purti_shared.config import Settings
 from purti_shared.db import ResilientStore
+from worker import checks
 from worker.browser_audio import BrowserSerializer
 from worker.language import LanguageFollower, VoiceFollower
 from worker.main import create_app
-from worker.pipeline import BROWSER_AUDIO, PHONE_AUDIO, build_pipeline, build_stt, build_tts
+from worker.pipeline import (
+    BROWSER_AUDIO,
+    PHONE_AUDIO,
+    SilenceTrimmer,
+    build_pipeline,
+    build_stt,
+    build_tts,
+)
 
 
 class FakeTransport(BaseTransport):
@@ -45,11 +55,11 @@ def test_health():
         assert client.get("/health").json() == {"status": "ok", "service": "voice-worker"}
 
 
-def test_speech_recognition_waits_for_pauses_and_detects_language(settings):
-    stt = build_stt(settings, PHONE_AUDIO)
+def test_speech_recognition_is_quick_and_knows_the_language(settings):
+    stt = build_stt(settings, PHONE_AUDIO, "kn-IN")
     assert stt._settings.model == "saaras:v4"
-    assert stt._settings.language is None
-    assert stt._settings.silence_duration_ms == 2500
+    assert stt._settings.language == "kn-IN"
+    assert stt._settings.silence_duration_ms == 300
 
 
 @pytest.mark.parametrize(("audio", "rate"), [(PHONE_AUDIO, 8000), (BROWSER_AUDIO, 24000)])
@@ -65,30 +75,60 @@ def spoken(text, language):
     return TranscriptionFrame(text=text, user_id="", timestamp="", language=language)
 
 
-async def test_language_follows_the_speaker_but_not_single_words():
+async def test_recognition_is_told_when_the_language_changes():
     follower = LanguageFollower("kn-IN")
-    heard = [spoken("OK", "en-IN"), spoken("mala madat pahije", "mr-IN")]
-    await run_test(follower, frames_to_send=heard)
-    assert follower.language == "kn-IN"
-    await run_test(follower, frames_to_send=[spoken("मुझे मदद चाहिए", "hi-IN")])
+    follower.clean = lambda text: "" if text == "echo" else text
+    asked = []
+
+    async def note(frame, direction):
+        asked.append((frame.delta.language, direction))
+
+    follower.push_frame = note
+    await follower.follow("kn-IN")
+    await follower.follow("hi-IN")
+    assert asked == [("hi-IN", FrameDirection.UPSTREAM)]
     assert follower.language == "hi-IN"
 
 
-async def test_one_misheard_phrase_does_not_change_the_language():
+async def test_echoes_are_not_passed_on():
     follower = LanguageFollower("kn-IN")
-    kannada, short = spoken("ನನಗೆ ಸಹಾಯ ಬೇಕು", "kn-IN"), "next to the shop"
-    await run_test(follower, frames_to_send=[kannada, spoken(short, "en-IN")])
-    assert follower.language == "kn-IN"
-    await run_test(follower, frames_to_send=[spoken(short, "en-IN")])  # Twice in a row.
-    assert follower.language == "en-IN"
-    await run_test(follower, frames_to_send=[spoken("ಕನ್ನಡ ಮಾತಾಡಿ", "kn-IN")])  # They ask for it.
-    assert follower.language == "kn-IN"
-    follower.locked = lambda: True
+    follower.clean = lambda text: "" if text == "echo" else text
     down, _ = await run_test(
-        follower, frames_to_send=[spoken("someone else is talking in this room", "en-IN")]
+        follower, frames_to_send=[spoken("echo", "kn-IN"), spoken("ಹೌದು", "kn-IN")]
     )
-    assert follower.language == "kn-IN"
-    assert not any(isinstance(frame, TranscriptionFrame) for frame in down)
+    assert [f.text for f in down if isinstance(f, TranscriptionFrame)] == ["ಹೌದು"]
+
+
+async def test_language_check_needs_evidence(monkeypatch):
+    spoken, wish = "", "No"
+
+    async def answer(settings, messages, **_):
+        return wish if "They name a language" in messages[0]["content"] else spoken
+
+    async def check(text, heard_as="kn-IN"):
+        return await checks.spoken_language(Settings(), text, heard_as)
+
+    monkeypatch.setattr(checks, "chat", answer)
+    spoken = "mujhe, hai | Hindi"
+    assert await check("ಮುಝೆ ಡಾಕ್ಟರ್ ಸೆ ಮಿಲ್ನಾ ಹೈ") == "hi-IN"
+    assert await check("ಓಕೆ ಥ್ಯಾಂಕ್ ಯು") is None  # Too short to tell.
+    spoken = "what, is | English"  # A translation, not what they said.
+    assert await check("ಪಾಸ್ಪೋರ್ಟ್ ಆಫೀಸ್ ಟೈಮಿಂಗ್ ಏನು?") is None
+    assert await check("English newspaper", "en-IN") is None
+    spoken = "can, you, is | English"
+    assert await check("ಕ್ಯಾನ್ ಯು ಚೆಕ್ ಇಫ್ ದ ಬ್ಯಾಂಕ್ ಇಸ್ ಓಪನ್") == "en-IN"
+    wish = "Hindi"
+    assert await check("Hindi cinema", "en-IN") is None
+    assert await check("Please speak Hindi", "en-IN") == "hi-IN"
+
+
+async def test_long_silences_in_speech_are_shortened():
+    sound, silence = b"\1\0" * 800, b"\0\0" * 8000 * 3
+    frames = [TTSAudioRawFrame(sound + silence, 8000, 1), TTSAudioRawFrame(silence, 8000, 1)]
+    frames.append(TTSAudioRawFrame(sound, 8000, 1))
+    down, _ = await run_test(SilenceTrimmer(), frames_to_send=frames)
+    audio = b"".join(f.audio for f in down if isinstance(f, TTSAudioRawFrame))
+    assert len(audio) == 2 * len(sound) + int(0.6 * 8000) * 2
 
 
 def reply(*words):
@@ -180,4 +220,4 @@ def test_calls_beyond_the_limit_are_turned_away():
 
 def test_missing_key_is_explained():
     with pytest.raises(RuntimeError, match="SARVAM_API_KEY"):
-        build_stt(Settings(), PHONE_AUDIO)
+        build_stt(Settings(), PHONE_AUDIO, "kn-IN")

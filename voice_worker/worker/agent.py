@@ -24,9 +24,16 @@ class LiteLLMService(OpenAILLMService):
     supports_developer_role = False
 
     def __init__(
-        self, settings: Settings, system_prompt: str, reminder: Callable[[], str] | None = None
+        self,
+        settings: Settings,
+        system_prompt: str,
+        reminder: Callable[[], str] | None = None,
+        has_time_to_think: Callable[[], bool] = lambda: False,
     ):
-        """`reminder` is added to every request, after the conversation, and never saved."""
+        """`reminder` is added to every request, after the conversation, and never saved.
+
+        Thinking makes a reply start seconds later, so it needs a moment when nobody is waiting.
+        """
         # The parent requires a key, but its own OpenAI client is never used.
         super().__init__(
             api_key="unused",
@@ -35,7 +42,9 @@ class LiteLLMService(OpenAILLMService):
             ),
         )
         self._purti_settings = settings
+        self._quick_settings = settings.model_copy(update={"litellm_reasoning_effort": None})
         self._reminder = reminder
+        self._has_time_to_think = has_time_to_think
 
     async def get_chat_completions(self, context: LLMContext):
         params = await self.get_llm_adapter().get_llm_invocation_params(
@@ -49,9 +58,10 @@ class LiteLLMService(OpenAILLMService):
             if key != "messages" and value and not isinstance(value, NotGiven)
         }
         messages = params["messages"]
+        settings = self._purti_settings if self._has_time_to_think() else self._quick_settings
         if self._reminder:
             messages = with_reminder(messages, self._reminder())
-        return _chunks(lambda: stream_chat(self._purti_settings, messages, **options))
+        return _chunks(lambda: stream_chat(settings, messages, **options))
 
 
 def with_reminder(messages: list[dict[str, Any]], reminder: str) -> list[dict[str, Any]]:
