@@ -102,6 +102,7 @@ async def run_elder_call(
     settings: Settings,
     outbound: OutboundCalls,
     llm: FrameProcessor | None = None,
+    recorder: FrameProcessor | None = None,
 ) -> None:
     """Hold the conversation until the caller leaves. The `calls` row must already exist."""
     known = await load_context(call)
@@ -141,6 +142,7 @@ async def run_elder_call(
             ELDER,
             greet,
             after_reply=lambda: _keep_promises(call, outbound, settings),
+            recorder=recorder,
         )
     finally:
         greeting.cancel()
@@ -656,6 +658,7 @@ async def _converse(
     start: Starter,
     pauses: Pauses | None = None,
     after_reply: Callable[[], Coroutine[Any, Any, None]] | None = None,
+    recorder: FrameProcessor | None = None,
 ) -> None:
     parts = build_pipeline(
         settings,
@@ -665,6 +668,7 @@ async def _converse(
         language=call.language,
         tools=toolbox.schema,
         pauses=pauses,
+        recorder=recorder,
     )
     worker = parts.worker
     parts.language.clean = call.without_echo

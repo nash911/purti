@@ -14,6 +14,7 @@ from purti_shared.db import ResilientStore, create_store
 
 from .calls import router
 from .outbound import OutboundCalls
+from .recordings import create_recordings
 
 
 def create_app(settings: Settings | None = None, store: ResilientStore | None = None) -> FastAPI:
@@ -38,6 +39,7 @@ def create_app(settings: Settings | None = None, store: ResilientStore | None = 
     app.state.store = store
     app.state.active_calls = 0
     app.state.browser_calls = {}
+    app.state.recordings = create_recordings(settings)
     app.state.outbound = OutboundCalls(settings)
     app.add_middleware(
         CORSMiddleware, allow_origins=settings.web_origins, allow_methods=["GET", "DELETE"]

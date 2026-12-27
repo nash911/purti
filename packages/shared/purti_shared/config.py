@@ -64,6 +64,7 @@ class Settings(BaseSettings):
 
     # Limits what one abusive visitor can cost.
     max_concurrent_calls: int = Field(default=20, ge=1)
+    record_calls: bool = True  # Browser calls, in private storage.
     max_call_seconds: int = Field(default=30 * 60, ge=120)
 
     # How long an elder may be silent before Purti replies. Seniors pause mid-sentence, so it

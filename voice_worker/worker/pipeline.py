@@ -153,6 +153,7 @@ def build_pipeline(
     language: Language,
     tools: ToolsSchema | None = None,
     pauses: Pauses | None = None,
+    recorder: FrameProcessor | None = None,
 ) -> CallPipeline:
     """Assemble one call's pipeline."""
     pauses = pauses or Pauses(
@@ -185,6 +186,7 @@ def build_pipeline(
             SilenceTrimmer(),
             speaking,
             transport.output(),
+            *([recorder] if recorder else []),
             aggregators.assistant(),
         ]
     )

@@ -25,6 +25,8 @@ class Call:
     language: Language  # What the other person is speaking now.
     store: ResilientStore
     elder_id: str | None = None
+    # Deletes the recordings of their calls, if there can be any.
+    delete_recordings: Callable[[], Awaitable[None]] | None = None
     name: str = ""  # What to call the elder, once it is known.
     # The last language other than English they spoke. Letters are often read out in English.
     indian_language: Language | None = None

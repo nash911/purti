@@ -7,8 +7,10 @@ import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from functools import partial
 from uuid import UUID, uuid4
 
+import httpx
 from fastapi import APIRouter, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from pipecat.runner.utils import parse_telephony_websocket
 from pipecat.serializers.base_serializer import FrameSerializer
@@ -29,6 +31,7 @@ from .language import SUPPORTED
 from .memory import forget_elder, visitor_elder, visitor_id, what_is_remembered
 from .outbound import OutboundCalls
 from .pipeline import BROWSER_AUDIO, PHONE_AUDIO
+from .recordings import Recordings, build_recorder
 from .session import run_elder_call, run_outbound_call
 from .state import Call
 
@@ -54,7 +57,9 @@ async def visitor(request: Request, response: Response, session_id: str) -> dict
         call.transcript and not call.forget for call in _calls_of(request.app.state, elder_id)
     )
     response.headers["Cache-Control"] = "no-store"
-    return {"name": name, "remembered": remembered or talking}
+    state = request.app.state
+    recorded = state.recordings is not None and state.settings.record_calls
+    return {"name": name, "remembered": remembered or talking, "recorded": recorded}
 
 
 @router.delete("/visitors/{session_id}", status_code=204)
@@ -66,6 +71,13 @@ async def forget_visitor(request: Request, session_id: str) -> None:
         call.transcript.clear()
         call.journal.clear()
     await forget_elder(request.app.state.store, elder_id)
+    recordings: Recordings | None = request.app.state.recordings
+    if recordings:
+        try:
+            await recordings.delete_all(elder_id)
+        except httpx.HTTPError as error:
+            logger.warning("Could not delete recordings: %s", type(error).__name__)
+            raise HTTPException(503, "Some recordings could not be deleted yet") from None
 
 
 def _visitor(request: Request, session_id: str) -> str:
@@ -111,9 +123,15 @@ async def browser_call(websocket: WebSocket, session_id: str, language: str = "k
         )
         transport = _transport(websocket, BrowserSerializer(), settings)
         state = websocket.app.state
+        recorder = None
+        if recordings := state.recordings:
+            call.delete_recordings = partial(recordings.delete_all, call.elder_id)
+            recorder = build_recorder(call, recordings) if settings.record_calls else None
         state.browser_calls[call.id] = call
         try:
-            await run_elder_call(call, transport, BROWSER_AUDIO, settings, state.outbound)
+            await run_elder_call(
+                call, transport, BROWSER_AUDIO, settings, state.outbound, recorder=recorder
+            )
         finally:
             del state.browser_calls[call.id]
 

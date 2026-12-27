@@ -72,6 +72,8 @@ def memory_tools(call: Call) -> list[Tool]:
         call.tasks = ""
         await call.finish_saving()
         await forget_elder(store, call.elder_id)
+        if call.delete_recordings:
+            await call.delete_recordings()
         return {"forgotten": True, "advice": "Confirm it warmly, and stop using what you knew."}
 
     return [

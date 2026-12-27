@@ -3,12 +3,13 @@ const PLAYBACK_RATE = 24000;
 const button = document.getElementById("call");
 const languageSelect = document.getElementById("language");
 const nameInput = document.getElementById("name");
+const recordedNotice = document.getElementById("recorded");
 const forgetButton = document.getElementById("forget");
 const callStatus = document.getElementById("call-status");
 const transcript = document.getElementById("transcript");
 
 let call = null;
-let visitor = { name: "", remembered: false };
+let visitor = { name: "", remembered: false, recorded: false };
 
 const voiceUrl = (window.PURTI_CONFIG?.PUBLIC_VOICE_WS_URL || "ws://localhost:8001").replace(/\/$/, "");
 
@@ -110,6 +111,7 @@ function showVisitor() {
   const busy = call !== null;
   if (visitor.name) nameInput.value = visitor.name;
   nameInput.disabled = busy || visitor.name !== "";
+  recordedNotice.hidden = !visitor.recorded;
   forgetButton.hidden = !visitor.remembered;
   forgetButton.disabled = busy;
 }
@@ -138,7 +140,7 @@ async function forgetMe() {
     showVisitor();
     return;
   }
-  visitor = { name: "", remembered: false };
+  visitor = { ...visitor, name: "", remembered: false };
   nameInput.value = "";
   transcript.replaceChildren();
   callStatus.textContent = "Purti has forgotten you.";

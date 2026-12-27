@@ -1,3 +1,6 @@
+import asyncio
+import io
+import wave
 from uuid import uuid4
 
 import pytest
@@ -31,6 +34,8 @@ from worker.pipeline import (
     build_stt,
     build_tts,
 )
+from worker.recordings import build_recorder
+from worker.state import Call
 
 
 class FakeTransport(BaseTransport):
@@ -221,27 +226,50 @@ def test_calls_beyond_the_limit_are_turned_away():
 def test_the_page_can_show_and_delete_what_is_remembered(monkeypatch):
     names = []
 
-    async def talk(call, transport, *_):
+    async def talk(call, transport, *_, **__):
         profile = await call.store.fetch("elders", {"id": call.elder_id})
         names.append(profile.rows[0]["full_name"])
 
     monkeypatch.setattr("worker.calls.run_elder_call", talk)
     client = TestClient(create_app(Settings(), ResilientStore(None)))
     page = "/visitors/session-1"
-    assert client.get(page).json() == {"name": "", "remembered": False}
+    assert client.get(page).json() == {"name": "", "remembered": False, "recorded": False}
     for message in ({"name": "Test Person"}, {"name": ""}):
         with client.websocket_connect("/ws/voice/session-1", headers=ORIGIN) as socket:
             socket.send_json(message)
             while len(names) == 0 or (message["name"] == "" and len(names) == 1):
                 pass
     assert names == ["Test Person", "Test Person"]
-    assert client.get(page).json() == {"name": "Test Person", "remembered": True}
+    assert client.get(page).json() == {"name": "Test Person", "remembered": True, "recorded": False}
     assert client.get("/visitors/session-2").json()["remembered"] is False
     assert client.delete(page).status_code == 204
-    assert client.get(page).json() == {"name": "", "remembered": False}
+    assert client.get(page).json() == {"name": "", "remembered": False, "recorded": False}
     assert client.get("/visitors/bad!").status_code == 404
 
 
 def test_missing_key_is_explained():
     with pytest.raises(RuntimeError, match="SARVAM_API_KEY"):
         build_stt(Settings(), PHONE_AUDIO, "kn-IN")
+
+
+async def test_a_recording_is_saved_in_parts_and_never_after_forgetting(settings):
+    saved, deleted = {}, []
+
+    class Storage:
+        async def save(self, path, audio):
+            saved[path] = audio
+            call.forget = len(saved) == 2
+
+        async def delete_all(self, elder_id):
+            deleted.append(elder_id)
+
+    call = Call("c", "s", "en-IN", ResilientStore(None), "e")
+    recorder = build_recorder(call, Storage())
+    for part in (1, 2, 3):
+        await recorder._call_event_handler("on_audio_data", b"\0" * 64, 16000, 2)
+        await asyncio.sleep(0.01)
+        await call.finish_saving()
+        assert len(saved) == min(part, 2)
+    assert list(saved) == ["e/c-01.wav", "e/c-02.wav"] and deleted == ["e"]
+    with wave.open(io.BytesIO(saved["e/c-01.wav"])) as wav:
+        assert (wav.getnchannels(), wav.getframerate(), wav.getnframes()) == (2, 16000, 16)
