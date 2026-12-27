@@ -101,7 +101,7 @@ Row-level security is on for every table with no public policies, so only the se
 
 ## Set up web search
 
-Get a key from [Tavily](https://tavily.com) and set `SEARCH_API_KEY`. Without one, Purti offers to phone the place instead.
+Get a key from [Exa](https://exa.ai) and set `EXA_API_KEY`. A [Tavily](https://tavily.com) key in `SEARCH_API_KEY` is the backup for when Exa fails or runs out of credits. Without one, Purti offers to phone the place instead.
 
 ## Set up phone calls
 

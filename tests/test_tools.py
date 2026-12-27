@@ -42,6 +42,7 @@ from worker.tools.cricket import _Scores, cricket_tool
 from worker.tools.maps import _later, maps_tools
 from worker.tools.registry import MAX_TOOL_USES_PER_TURN, Toolbox
 from worker.tools.schemes import schemes_tool
+from worker.tools.search_api import find_pages
 from worker.tools.trains import train_tools
 from worker.tools.weather import _air, _likely, weather_tool
 
@@ -1266,3 +1267,30 @@ async def test_a_reply_that_is_being_written_is_not_silence(settings, monkeypatc
     assert service.is_replying  # Written, but not heard yet.
     monkeypatch.setattr("worker.agent._SECONDS_UNTIL_HEARD", 0)
     assert not service.is_replying
+
+
+async def test_the_backup_search_is_used_only_when_exa_fails(settings, monkeypatch):
+    asked, status = [], 200
+    exa = {"results": [{"title": "A", "url": "1", "highlights": ["x" * 2000, "y"]}]}
+    tavily = {"results": [{"title": "B", "url": "2", "content": "backup"}]}
+
+    async def post(_self, url, json, **_):
+        asked.append(json)
+        ours = "exa.ai" in url
+        request = httpx.Request("POST", url)
+        return httpx.Response(
+            status if ours else 200, json=exa if ours else tavily, request=request
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    keys = {"exa_api_key": SecretStr("key"), "search_api_key": SecretStr("key")}
+    both = settings.model_copy(update=keys)
+    [page] = await find_pages(both, "gold", only_today=True, sites=["gov.in"])
+    assert page["title"] == "A" and len(page["text"]) == 900 and page["published"] == "not known"
+    assert len(asked) == 1 and asked[0]["includeDomains"] == ["gov.in"]
+    assert asked[0]["type"] == "lite" and "startPublishedDate" in asked[0]
+    status = 402  # Out of credits.
+    assert [page["text"] for page in await find_pages(both, "gold")] == ["backup"]
+    only_exa = settings.model_copy(update={"exa_api_key": SecretStr("key")})
+    with pytest.raises(httpx.HTTPStatusError):
+        await find_pages(only_exa, "gold")

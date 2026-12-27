@@ -59,8 +59,8 @@ class Settings(BaseSettings):
     # Turn off while developing, to place calls at any hour.
     third_party_window_enforced: bool = True
 
-    search_provider: Literal["tavily"] = "tavily"
-    search_api_key: SecretStr | None = None
+    exa_api_key: SecretStr | None = None
+    search_api_key: SecretStr | None = None  # For Tavily, used when Exa does not answer.
     # Needs "Places API (New)", "Routes API" and "Air Quality API".
     google_maps_api_key: SecretStr | None = None
     cricket_api_key: SecretStr | None = None

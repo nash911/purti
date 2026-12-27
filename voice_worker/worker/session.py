@@ -219,7 +219,7 @@ def elder_toolbox(call: Call, settings: Settings, outbound: OutboundCalls) -> To
         *memory_tools(call),
         emergency_tool(call),
     ]
-    if settings.search_api_key:
+    if settings.exa_api_key or settings.search_api_key:
         tools = [web_search_tool(call, settings), schemes_tool(settings), *tools]
     if settings.google_maps_api_key:
         tools = maps_tools(call, settings) + tools
