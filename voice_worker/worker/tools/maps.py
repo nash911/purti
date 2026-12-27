@@ -84,7 +84,11 @@ def maps_tools(settings: Settings) -> list[Tool]:
         unsure = any("not_sure_because" in place for place in shown)
         return {"places": shown, "advice": _ADVICE + (_UNSURE if unsure else "")}
 
-    async def directions(start: str, destination: str, travel_by: str) -> Result:
+    async def directions(
+        start: str, destination: str, travel_by: str, leave_at: str = "now"
+    ) -> Result:
+        # Google takes a time only for buses and trains, unless we pay for traffic forecasts.
+        leaving = _later(leave_at) if travel_by == "bus_or_train" else None
         found = await ask_google(
             _ROUTES_URL,
             ",".join(_ROUTE_FIELDS),
@@ -94,6 +98,7 @@ def maps_tools(settings: Settings) -> list[Tool]:
                 "travelMode": _TRAVEL_MODES[travel_by],
                 "regionCode": "IN",
                 "languageCode": "en",
+                **({"departureTime": leaving.isoformat()} if leaving else {}),
             },
         )
         if not found.get("routes"):
@@ -109,6 +114,11 @@ def maps_tools(settings: Settings) -> list[Tool]:
             result["fare"] = fare
         if travel_by == "bus_or_train":
             result["steps"] = _journey(steps)
+            if not any("transitDetails" in step for step in steps):
+                result["advice"] = (
+                    "There is no bus or metro at that time. If they travel later, such as in the "
+                    "morning, look again with that time as leave_at."
+                )
         return result
 
     return [
@@ -131,7 +141,8 @@ def maps_tools(settings: Settings) -> list[Tool]:
                 "where": {
                     "type": "string",
                     "description": "The area and town, in English letters. Use what you know "
-                    "about where they live. Write any if you do not know it.",
+                    "about where they live. The town alone is enough, so never ask for the area. "
+                    "Write any if you know neither.",
                 },
             },
             slow=True,
@@ -149,7 +160,14 @@ def maps_tools(settings: Settings) -> list[Tool]:
                 },
                 "destination": {"type": "string", "description": "Name or address, with the town"},
                 "travel_by": {"type": "string", "enum": list(_TRAVEL_MODES)},
+                "leave_at": {
+                    "type": "string",
+                    "description": "When they set out, in India, such as 2027-01-31T09:30. If the "
+                    "trip is for another day or for opening time, choose a fitting time. "
+                    "Otherwise now.",
+                },
             },
+            optional=("leave_at",),
             slow=True,
         ),
     ]
@@ -189,6 +207,16 @@ def _hours(place: dict) -> dict:
         label = {0: "today, ", 1: "tomorrow, "}.get(ahead, "")
         days[f"{label}{day:%A}"] = texts[day.weekday()].partition(": ")[2]
     return {"open_now": hours.get("openNow"), "hours": days}
+
+
+def _later(leave_at: str) -> datetime | None:
+    """The time to set out, or None for now. Google refuses times in the past."""
+    try:
+        leaving = datetime.fromisoformat(leave_at.strip())
+    except ValueError:
+        return None
+    leaving = leaving if leaving.tzinfo else leaving.replace(tzinfo=_INDIA)
+    return leaving if leaving > datetime.now(_INDIA) else None
 
 
 def _text(part: dict, key: str) -> str:

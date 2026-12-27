@@ -38,7 +38,7 @@ from worker.session import (
 )
 from worker.state import Call
 from worker.tasks import update_tasks
-from worker.tools.maps import maps_tools
+from worker.tools.maps import _later, maps_tools
 from worker.tools.registry import MAX_TOOL_USES_PER_TURN, Toolbox
 from worker.tools.weather import _likely
 
@@ -660,6 +660,18 @@ async def test_directions_name_the_bus(google):
     found = await google("directions", {"routes": [route]}, **trip)
     assert found["takes"] == "20 mins"
     assert found["steps"] == ["Bus 1A towards Town, from Here to There, 3 stops"]
+
+
+async def test_no_bus_at_night_is_explained(google):
+    trip = {"start": "A", "destination": "B", "travel_by": "bus_or_train"}
+    found = await google("directions", {"routes": [{"legs": [{"steps": [{}]}]}]}, **trip)
+    assert "no bus" in found["advice"]
+
+
+def test_time_to_set_out():
+    assert _later("2099-01-31T09:30").isoformat() == "2099-01-31T09:30:00+05:30"
+    assert _later("2020-01-31T09:30") is None
+    assert _later("now") is None
 
 
 def test_the_most_likely_town_is_chosen():
