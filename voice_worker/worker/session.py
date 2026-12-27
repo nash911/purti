@@ -48,9 +48,11 @@ from .state import Call
 from .tasks import update_tasks
 from .tools.documents import explain_document_tool
 from .tools.emergency import emergency_tool
+from .tools.maps import maps_tools
 from .tools.memory import memory_tools
 from .tools.phone_call import phone_call_tools
 from .tools.registry import Result, Tool, Toolbox
+from .tools.weather import weather_tool
 from .tools.web_search import web_search_tool
 
 logger = logging.getLogger(__name__)
@@ -136,7 +138,7 @@ async def run_elder_call(
             or LiteLLMService(
                 settings,
                 elder_prompt(known, toolbox),
-                lambda: reminder(call, outbound),
+                lambda: reminder(call, outbound, "web_search" in toolbox),
                 has_time_to_think=lambda: call.reacting_to_news,
             ),
             ELDER,
@@ -207,6 +209,7 @@ async def _say_when_quiet(
 
 def elder_toolbox(call: Call, settings: Settings, outbound: OutboundCalls) -> Toolbox:
     tools = [
+        weather_tool(),
         explain_document_tool(call, settings),
         *phone_call_tools(call, outbound),
         *memory_tools(call),
@@ -214,6 +217,8 @@ def elder_toolbox(call: Call, settings: Settings, outbound: OutboundCalls) -> To
     ]
     if settings.search_api_key:
         tools.insert(0, web_search_tool(call, settings))
+    if settings.google_maps_api_key:
+        tools = maps_tools(settings) + tools
     return Toolbox(call, tools)
 
 
@@ -233,7 +238,7 @@ def elder_prompt(known: str, toolbox: Toolbox) -> str:
     return "\n\n".join(parts)
 
 
-def reminder(call: Call, outbound: OutboundCalls | None = None) -> str:
+def reminder(call: Call, outbound: OutboundCalls | None = None, can_search: bool = False) -> str:
     """What matters most for the next reply. Without it, the model often misses these."""
     language = LANGUAGE_NAMES[call.language]
     if call.language == "en-IN" and call.indian_language:
@@ -264,6 +269,14 @@ def reminder(call: Call, outbound: OutboundCalls | None = None) -> str:
         if call.ending
         else ""
     )
+    look_up = (
+        "You can look up anything on the web, which they may call Google, even if you said before "
+        "that you cannot. If you do not have the answer yet, use the right tool now instead of "
+        "replying. Never offer to search, and never tell them to look it up themselves. "
+        if can_search
+        else "If a tool can answer, use it now instead of offering to. "
+    )
+    now_there = datetime.now(_INDIA)
     name = (
         "You do not know their name yet. If their latest words give it, use remember now, as kind "
         "name and with only the name in English letters, and then ask how you can help. "
@@ -272,11 +285,14 @@ def reminder(call: Call, outbound: OutboundCalls | None = None) -> str:
         else ""
     )
     return (
-        f"It is now {datetime.now(_INDIA):%I:%M %p} in India. {tasks}{phone_call} {now}{ending}"
+        f"In India it is now {now_there:%I:%M %p} on {now_there:%A, %d %B}, and tomorrow is "
+        f"{now_there + timedelta(days=1):%A, %d %B}. {tasks}{phone_call} {now}{ending}"
         f"{name}"
         f"{reply} If they doubt a fact, check it again with a tool instead of repeating it. If "
         "they may be in danger, unwell, or being cheated, use flag_emergency before you answer, "
-        "once. Use a tool for facts. Keep it to three short sentences at most."
+        f"once. {look_up}When you reply, use one short sentence of at most 15 words, or two if you "
+        "must. Give just what they asked, and stop: do not repeat their question, say their name, "
+        "or ask if they need anything else."
     ).strip()
 
 

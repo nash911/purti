@@ -2,9 +2,11 @@
 
 import asyncio
 import logging
+from datetime import UTC, datetime
 from typing import Literal
 from unicodedata import category
 from uuid import NAMESPACE_URL, uuid5
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel
 
@@ -19,6 +21,7 @@ from .state import Call, was_said
 logger = logging.getLogger(__name__)
 
 GREETING_SECONDS = 2.5
+_INDIA = ZoneInfo("Asia/Kolkata")
 
 
 _WORDS_IN_A_NAME = 5
@@ -116,7 +119,7 @@ async def load_context(call: Call) -> str:
     # Errands can mention health, so they are left for `look_back`, when the elder asks.
     own = [row for row in calls.rows if row.get("channel") != "outbound_third_party"]
     summaries = [row for row in own if row.get("summary")][:3]
-    lines += [f"Call on {str(row['started_at'])[:10]}: {row['summary']}" for row in summaries]
+    lines += [f"Call on {_when(row['started_at'])}: {row['summary']}" for row in summaries]
     if lines:
         call.record("memory_loaded", "system", payload={"items": len(lines)})
     return "\n".join(lines)
@@ -145,6 +148,15 @@ async def write_greeting(settings: Settings, known: str, language: Language) -> 
         logger.warning("Using the standard greeting: %s", type(error).__name__)
         return None
     return greeting if 0 < len(greeting) < 250 else None
+
+
+def _when(started_at: object) -> str:
+    """In words, because the model took a call from a minute ago for yesterday's."""
+    started = datetime.fromisoformat(str(started_at))
+    started = (started if started.tzinfo else started.replace(tzinfo=UTC)).astimezone(_INDIA)
+    days = (datetime.now(_INDIA).date() - started.date()).days
+    day = {0: "today", 1: "yesterday"}.get(days, f"{days} days ago")
+    return f"{started:%A %d %B, %I:%M %p} ({day})"
 
 
 class _Note(BaseModel):

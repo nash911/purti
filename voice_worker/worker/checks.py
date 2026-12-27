@@ -198,23 +198,23 @@ async def check_pages(
         if page.matches in ("another_one", "unrelated") or not 0 <= page.number < len(pages):
             continue
         text = " ".join(pages[page.number].values()).lower()
-        same = _same_name(name, page.full_name_on_page, text, where)
+        same = same_name(name, page.full_name_on_page, text, where)
         if same == "no":
             continue
         doubt = f"the name there is {page.full_name_on_page}" if same == "alike" else ""
         if page.matches == "may_be_the_same_one":
             doubt = page.what_differs.strip() or page.full_name_on_page
-        if where.strip() and not _mentions(text, where):
+        if where.strip() and not mentions(text, where):
             # A place of the same name in another town misleads most. The model sometimes fills in
             # the town that was asked for, so see what the page really says.
-            if _mentions(text, page.town_on_page):
+            if mentions(text, page.town_on_page):
                 continue
             doubt = doubt or "the page does not show the town"
         useful[page.number] = (page.about, doubt)
     return useful
 
 
-def _same_name(asked: str, on_page: str, text: str, where: str) -> str:
+def same_name(asked: str, on_page: str, text: str, where: str) -> str:
     """Compare two names without the words that many places share: yes, alike or no."""
     shared = set(re.findall(r"\w+", where.lower())) | _COMMON_IN_NAMES
 
@@ -229,7 +229,7 @@ def _same_name(asked: str, on_page: str, text: str, where: str) -> str:
     return "alike" if alike >= _NAMES_ALIKE else "no"
 
 
-def _mentions(text: str, place: str) -> bool:
+def mentions(text: str, place: str) -> bool:
     names = {word for word in re.findall(r"\w+", place.lower()) if len(word) > 3}
     both = {name for pair in CITY_NAMES.items() for name in pair if set(pair) & names}
     return any(name in text for name in (names | both) - {"india"} - _COMMON_IN_NAMES)

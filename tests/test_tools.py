@@ -38,7 +38,9 @@ from worker.session import (
 )
 from worker.state import Call
 from worker.tasks import update_tasks
+from worker.tools.maps import maps_tools
 from worker.tools.registry import MAX_TOOL_USES_PER_TURN, Toolbox
+from worker.tools.weather import _likely
 
 SETTINGS = Settings()
 ELDER = "00000000-0000-0000-0000-000000000001"
@@ -586,6 +588,90 @@ async def test_nothing_is_saved_if_they_are_forgotten_while_it_is_written(
     assert await rows(call, "memory_notes") == []
 
 
+PLACE = {
+    "displayName": {"text": "Test Sub-Registrar Office"},
+    "formattedAddress": "1 Demo Road, Koramangala, Bengaluru",
+    "businessStatus": "OPERATIONAL",
+    "currentOpeningHours": {
+        "openNow": False,
+        "weekdayDescriptions": [
+            f"{day}: {'Closed' if day == 'Sunday' else '10:00 AM - 5:30 PM'}"
+            for day in "Monday Tuesday Wednesday Thursday Friday Saturday Sunday".split()
+        ],
+    },
+}
+
+
+@pytest.fixture
+def google(settings, monkeypatch):
+    """Find a place with a pretended answer from Google Maps."""
+    answers = []
+
+    async def post(_self, url, **_):
+        return httpx.Response(200, json=answers.pop(0), request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    key = settings.model_copy(update={"google_maps_api_key": SecretStr("key")})
+    tools = {tool.name: tool.run for tool in maps_tools(key)}
+
+    async def use(tool, answer, **arguments):
+        answers.append(answer)
+        return await tools[tool](**arguments)
+
+    return use
+
+
+async def test_opening_hours_come_with_the_right_day(google, monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 27, 23, tzinfo=tz)
+
+    monkeypatch.setattr("worker.tools.maps.datetime", Clock)
+    office = {"looking_for": "office", "name": "Sub Registrar", "where": "Koramangala"}
+    found = await google("find_place", {"places": [PLACE]}, **office)
+    assert found["places"][0]["hours"]["today, Sunday"] == "Closed"
+    assert found["places"][0]["hours"]["tomorrow, Monday"] == "10:00 AM - 5:30 PM"
+    assert "not_sure_because" not in found["places"][0]
+
+
+async def test_a_place_with_another_name_or_town_is_only_a_guess(google):
+    elsewhere = {"looking_for": "office", "name": "Sub Registrar", "where": "Mysuru"}
+    found = await google("find_place", {"places": [PLACE]}, **elsewhere)
+    assert "Koramangala" in found["places"][0]["not_sure_because"]
+    other = {"looking_for": "bakery", "name": "Zylo Bakery", "where": "any"}
+    found = await google("find_place", {"places": [PLACE]}, **other)
+    assert "not_sure_because" in found["places"][0]
+    assert (await google("find_place", {}, **other))["places"] == []
+
+
+async def test_directions_name_the_bus(google):
+    ride = {
+        "stopDetails": {"departureStop": {"name": "Here"}, "arrivalStop": {"name": "There"}},
+        "headsign": "Town",
+        "transitLine": {"nameShort": "1A", "vehicle": {"name": {"text": "Bus"}}},
+        "stopCount": 3,
+    }
+    route = {
+        "localizedValues": {"duration": {"text": "20 mins"}, "distance": {"text": "5 km"}},
+        "legs": [{"steps": [{"travelMode": "WALK"}, {"transitDetails": ride}]}],
+    }
+    trip = {"start": "A", "destination": "B", "travel_by": "bus_or_train"}
+    found = await google("directions", {"routes": [route]}, **trip)
+    assert found["takes"] == "20 mins"
+    assert found["steps"] == ["Bus 1A towards Town, from Here to There, 3 stops"]
+
+
+def test_the_most_likely_town_is_chosen():
+    towns = [
+        {"name": "Dubai", "admin1": "Uttar Pradesh", "country": "India", "country_code": "IN"},
+        {"name": "Dubai", "country": "United Arab Emirates", "population": 3790000},
+    ]
+    assert max(towns, key=lambda town: _likely(town, "UAE")) is towns[1]
+    assert max(towns, key=lambda town: _likely(town, "India")) is towns[0]
+    assert max(towns, key=lambda town: _likely(town, "Uttar Pradesh")) is towns[0]
+
+
 def test_reading_english_aloud_does_not_change_the_reply_language(call):
     call.heard("kn-IN")
     call.heard("en-IN")
@@ -955,3 +1041,8 @@ async def test_a_cancelled_call_is_not_reported_again(call, outbound, errand):
     await outbound._follow(errand.running)
     assert news == []
     assert "not needed" in outbound.status(call)
+
+
+def test_purti_knows_that_it_can_search(call):
+    assert "Google" in reminder(call, can_search=True)
+    assert "Google" not in reminder(call)

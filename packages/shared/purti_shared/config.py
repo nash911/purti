@@ -61,6 +61,8 @@ class Settings(BaseSettings):
 
     search_provider: Literal["tavily"] = "tavily"
     search_api_key: SecretStr | None = None
+    # Needs "Places API (New)" and "Routes API".
+    google_maps_api_key: SecretStr | None = None
 
     # Limits what one abusive visitor can cost.
     max_concurrent_calls: int = Field(default=20, ge=1)
