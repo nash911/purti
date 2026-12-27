@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from functools import partial
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -26,7 +27,7 @@ def config_js() -> str:
 
 class Handler(SimpleHTTPRequestHandler):
     def do_GET(self) -> None:
-        if not self._send_generated():
+        if not self._send_generated() and not self._send_part():
             super().do_GET()
 
     def do_HEAD(self) -> None:
@@ -43,6 +44,32 @@ class Handler(SimpleHTTPRequestHandler):
             return False
         return True
 
+    def _send_part(self) -> bool:
+        """Answer a request for part of a file. Safari only plays videos from servers that can."""
+        wanted = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
+        path = Path(self.translate_path(self.path))
+        if not wanted or not any(wanted.groups()) or not path.is_file():
+            return False
+        size = path.stat().st_size
+        first, last = wanted.groups()
+        start = int(first) if first else max(0, size - int(last))
+        end = min(int(last), size - 1) if first and last else size - 1
+        if start > end:
+            self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return True
+        self.send_response(HTTPStatus.PARTIAL_CONTENT)
+        self.send_header("Content-Type", self.guess_type(str(path)))
+        self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.end_headers()
+        with path.open("rb") as file:
+            file.seek(start)
+            self.wfile.write(file.read(end - start + 1))
+        return True
+
     def _send(self, content_type: str, text: str) -> None:
         body = text.encode()
         self.send_response(HTTPStatus.OK)
@@ -56,6 +83,7 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND)
 
     def end_headers(self) -> None:
+        self.send_header("Accept-Ranges", "bytes")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")

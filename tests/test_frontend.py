@@ -35,3 +35,21 @@ def test_config_exposes_only_public_values(url):
 
 def test_files_outside_static_are_not_served(url):
     assert httpx.get(f"{url}/%2e%2e/server.py").status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("wanted", "expected"),
+    [("bytes=0-1", slice(0, 2)), ("bytes=5-", slice(5, None)), ("bytes=-4", slice(-4, None))],
+)
+def test_part_of_a_file_can_be_requested(url, wanted, expected):
+    whole = (ROOT / "frontend/static/styles.css").read_bytes()
+    response = httpx.get(f"{url}/styles.css", headers={"Range": wanted})
+    assert (response.status_code, response.content) == (206, whole[expected])
+    assert response.headers["content-range"].endswith(f"/{len(whole)}")
+
+
+def test_a_part_beyond_the_end_or_outside_static_is_refused(url):
+    beyond = {"Range": "bytes=99999999-"}
+    assert httpx.get(f"{url}/styles.css", headers=beyond).status_code == 416
+    outside = httpx.get(f"{url}/%2e%2e/server.py", headers={"Range": "bytes=0-9"})
+    assert outside.status_code == 404
