@@ -169,6 +169,8 @@ class OutboundCalls:
 
         The outcome reaches the elder's call later, through `parent.notify`.
         """
+        if parent.ending:
+            return {"error": "This call is about to end, so it is too late to phone anyone."}
         last = self._phoned.get(parent.id)
         if (
             last
@@ -266,6 +268,18 @@ class OutboundCalls:
             "advice": f"You are ending the call to {current.errand.who}. Say so in a few words, "
             "and go on with what the elder wants instead, if anything.",
         }
+
+    def wrap_up(self, parent: Call) -> None:
+        """The elder's own call must end soon, so let the place go politely."""
+        self._next.pop(parent.id, None)
+        current = self._current(parent)
+        if current and not current.outcome.done() and not current.unwanted:
+            current.stop_waiting()
+            self._send(
+                current,
+                "The elder's line closes in a minute. Ask nothing more. Thank this person and "
+                "use finish_call now, with what you know so far.",
+            )
 
     def busy(self, parent: Call) -> bool:
         """Whether a phone call for this elder is going on or about to start."""
@@ -494,7 +508,8 @@ class OutboundCalls:
             await parent.store.update("calls", {"id": outbound.id}, {"summary": outcome})
         up_next = self._next.get(parent.id)
         await update_tasks(parent, self._settings)
-        if parent.notify:
+        # After a change of mind the elder has moved on, and `status` still shows how it ended.
+        if parent.notify and not outbound.unwanted:
             next_place = up_next.who if up_next else ""
             news = call_ended(who, outcome, outbound.elder_has_spoken, next_place)
             self._run(parent.notify(news))
@@ -557,10 +572,14 @@ def _conversation(transcript: list[dict], *, them: str, last: int) -> str:
 async def _about_the_elder(parent: Call) -> str:
     """Only what any place may ask a customer. Health and family are left out."""
     if parent.elder_id is None:
-        return ""
+        return "A senior citizen"
     found = await parent.store.fetch("elders", {"id": parent.elder_id}, limit=1)
     person = found.rows[0] if found.rows else {}
-    known = {"Name": person.get("full_name"), "Lives in": person.get("city")}
+    known = {
+        "Age group": "senior citizen",
+        "Name": person.get("full_name"),
+        "Lives in": person.get("city"),
+    }
     return ". ".join(f"{label}: {value}" for label, value in known.items() if value)
 
 

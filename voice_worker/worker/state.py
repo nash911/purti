@@ -15,6 +15,7 @@ from purti_shared.models import CallEvent, EventType, Language, Speaker
 # When both people are in one room, each phone picks up what Purti says on the other.
 _ECHO_SECONDS = 15
 _ECHO_WORDS = 4
+_MOST = 0.6  # Of the words in a quotation, since the model may not copy it exactly.
 
 
 @dataclass
@@ -38,9 +39,13 @@ class Call:
     notify: Callable[..., Awaitable[None]] | None = None
     # Speaks a fixed sentence, given in every language. Set once the call is running.
     say: Callable[[dict[Language, str]], Awaitable[None]] | None = None
+    # Waits until nobody is speaking. Set once the call is running.
+    quiet: Callable[[], Awaitable[None]] | None = None
     last_heard: float = 0.0  # When the other person last spoke, on the monotonic clock.
     other_line: "Call | None" = None  # The call that runs alongside this one.
     nudged_at: float = -1.0  # `last_heard` when Purti was last reminded of a promise.
+    news_came: bool = False  # Whether Purti is reacting to news, and not to the other person.
+    ending: bool = False  # Time is nearly up, so nothing new should be started.
     follow: Callable[[Language], None] | None = None  # Switches the language being listened for.
     _said: list[tuple[float, str]] = field(default_factory=list)
     _saves: set[asyncio.Task] = field(default_factory=set)
@@ -54,6 +59,29 @@ class Call:
     def someone_spoke(self) -> bool:
         return any(line["role"] != "agent" for line in self.transcript)
 
+    def latest_words(self) -> str:
+        """What the elder said since Purti last spoke to them, or just before that."""
+        lines: list[str] = []
+        for line in reversed(self.transcript):
+            if line["role"] != "agent":
+                lines.insert(0, line["text"])
+            elif lines:
+                break
+        return " ".join(lines)
+
+    def elder_said(self, quote: str, *, just_now: bool = False) -> bool:
+        """Whether the elder really used these words. The spelling and script may differ."""
+        said = (
+            [self.latest_words()]
+            if just_now
+            else [line["text"] for line in self.transcript if line["role"] != "agent"]
+        )
+        heard = {_bare(word) for text in said for word in text.split()}
+        words = [_bare(word) for word in quote.split()]
+        # Very short words, such as "I am", are in almost everything people say.
+        words = [word for word in words if len(word) > 1] or words
+        return bool(words) and sum(word in heard for word in words) >= _MOST * len(words)
+
     def spoke(self, text: str) -> None:
         """Note what Purti said here, to recognise its echo on the other line."""
         self._said = [*self._said[-9:], (time.monotonic(), text)]
@@ -63,16 +91,21 @@ class Call:
         if self.other_line is None:
             return text
         words = text.split()
+        before = len(words)
         since = time.monotonic() - _ECHO_SECONDS
         for at, said in self.other_line._said:
             if at < since:
                 continue
-            match = SequenceMatcher(
-                None, [_bare(word) for word in words], [_bare(w) for w in said.split()], False
-            ).find_longest_match()
+            # Short words made of vowels, such as "I", look different in each script.
+            places = [place for place, word in enumerate(words) if _has_consonant(word)]
+            heard = [_bare(words[place]) for place in places]
+            spoken = [_bare(word) for word in said.split() if _has_consonant(word)]
+            match = SequenceMatcher(None, heard, spoken, False).find_longest_match()
             if match.size >= _ECHO_WORDS:
-                del words[match.a : match.a + match.size]
-        if len(words) == len(text.split()):
+                first, last = match.a, match.a + match.size - 1
+                start = places[first - 1] + 1 if first else 0
+                del words[start : places[last] + 1]
+        if len(words) == before:
             return text
         return " ".join(words) if len(words) > 1 else ""
 
@@ -132,7 +165,15 @@ _CONSONANTS = dict(
 )
 
 
+def _has_consonant(word: str) -> bool:
+    return bool(_sounds(word))
+
+
 def _bare(word: str) -> str:
+    return _sounds(word) or re.sub(r"[.,?!;:।]", "", word).lower()
+
+
+def _sounds(word: str) -> str:
     word = re.sub(r"[.,?!;:।]", "", word).lower()
     letters = []
     for letter in word:
@@ -143,4 +184,4 @@ def _bare(word: str) -> str:
                 letter = "n" if offset == 0x02 else _CONSONANTS.get(offset, "")
         letters.append(letter)
     sounds = re.sub(r"[aeiou\W]|(?<=[bcdgjkpst])h", "", "".join(letters))
-    return re.sub(r"(.)\1+", r"\1", sounds) or word
+    return re.sub(r"(.)\1+", r"\1", sounds)

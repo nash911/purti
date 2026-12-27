@@ -1,5 +1,6 @@
 """Lets the agent phone a clinic, shop or office on the elder's behalf."""
 
+import re
 import time
 
 from purti_shared.documents import LANGUAGE_NAMES
@@ -17,14 +18,53 @@ _CHOSEN = (
 )
 _MEANT_FOR = ("answer_or_wish_for_the_place", "only_thanks", "elder_is_talking_to_purti")
 
+_CAN_BE_TRUE = ("yes", "impossible_or_a_joke")
+_PHONE_NUMBER = re.compile(r"(?:phone|mobile|contact)\D{0,30}(\+?\d[\d -]{4,}\d)", re.I)
+
+
+def _odd_phone_number(message: str) -> str:
+    """Models count digits badly, and speech recognition loses some."""
+    for found in _PHONE_NUMBER.findall(message):
+        digits = re.sub(r"\D", "", found)
+        local = re.sub(r"^(?:91(?=\d{10}$)|0+)", "", digits)
+        if not found.startswith("+") and len(local) not in (8, 10):
+            return f"The phone number has {len(digits)} digits, but it should have 10."
+    return ""
+
 
 def phone_call_tools(call: Call, outbound: OutboundCalls) -> list[Tool]:
     asked_at: float | None = None  # When Purti was told to let the elder choose.
+    # What was already pointed out, and after which words of the elder. The model may be right after
+    # all, so it is only made to think again.
+    raised: set[tuple[str, float]] = set()
+    doubted = False
+
+    def first_time(kind: str) -> bool:
+        new = (kind, call.last_heard) not in raised
+        raised.add((kind, call.last_heard))
+        return new
 
     async def make_phone_call(
-        who: str, place_choice: str, goal: str, speak: str, call_back: bool, background: str = ""
+        elders_words: str,
+        who: str,
+        place_choice: str,
+        goal: str,
+        speak: str,
+        call_back: bool,
+        background: str = "",
     ) -> Result:
         nonlocal asked_at
+        # In a long call the model may go back to an old wish instead of hearing the new one.
+        stale = not call.news_came and not call.elder_said(elders_words, just_now=True)
+        if stale and first_time("call"):
+            return {
+                "error": "Not called yet. The elder's latest words were: "
+                f'"{call.latest_words()}" If these ask for this call, agree to it or answer your '
+                "question about it, call again. If they are about something else, reply to that "
+                "and do not call."
+            }
+        if (problem := _odd_phone_number(f"{goal} {background}")) and first_time("number"):
+            return {"error": f"Not called yet. {problem} Ask the elder to say it again slowly."}
         # If the elder has spoken since then, they have had their say.
         had_their_say = asked_at is not None and call.last_heard > asked_at
         if place_choice == "i_picked_it_myself" and not call_back and not had_their_say:
@@ -35,12 +75,34 @@ def phone_call_tools(call: Call, outbound: OutboundCalls) -> list[Tool]:
             }
         return await outbound.start(call, Errand(who, goal, speak, background, call_back))
 
-    async def tell_phone_call(message: str, meant_for: str) -> Result:
+    async def tell_phone_call(
+        elders_words: str, message: str, meant_for: str, can_be_true: str
+    ) -> Result:
+        nonlocal doubted
         if meant_for == "elder_is_talking_to_purti":
             return {
                 "error": "Not passed on, because the elder was speaking to you. Reply to them "
                 "yourself. If the place is still waiting for an answer, then ask for it again."
             }
+        if not call.elder_said(elders_words) and first_time("tell"):
+            return {
+                "error": "Not passed on. The elder has not said this on this call. What you "
+                "remember from earlier may be out of date or was a joke, so ask them now. If they "
+                "did say it, try again with their exact words."
+            }
+        if can_be_true == "impossible_or_a_joke":
+            again, doubted = doubted, True
+            if again:
+                return {
+                    "error": "Not passed on. Leave out that detail, and tell the place that you "
+                    "do not have it."
+                }
+            return {
+                "error": "Not passed on, because it cannot be true. It was a joke or was misheard. "
+                "Say so lightly, and ask the elder for the real answer."
+            }
+        if (problem := _odd_phone_number(message)) and first_time("number"):
+            return {"error": f"Not passed on. {problem} Ask the elder to say it again slowly."}
         return await outbound.tell(call, message, meant_for == "only_thanks")
 
     async def stop_phone_call() -> Result:
@@ -53,6 +115,11 @@ def phone_call_tools(call: Call, outbound: OutboundCalls) -> list[Tool]:
         "If that call has ended, this phones them back.",
         run=tell_phone_call,
         parameters={
+            "elders_words": {
+                "type": "string",
+                "description": "The two to six words of the elder on this call that say this most "
+                "clearly, copied exactly as they stand, in the same language",
+            },
             "message": {
                 "type": "string",
                 "description": "What the elder decided or wants to know, complete and in English. "
@@ -63,6 +130,12 @@ def phone_call_tools(call: Call, outbound: OutboundCalls) -> list[Tool]:
                 "enum": list(_MEANT_FOR),
                 "description": "What the elder's latest words really were. A question, joke or "
                 "remark addressed to you is elder_is_talking_to_purti.",
+            },
+            "can_be_true": {
+                "type": "string",
+                "enum": list(_CAN_BE_TRUE),
+                "description": "Whether this can be true of a real person, taken literally. An "
+                "impossible age, date or number is impossible_or_a_joke.",
             },
         },
     )
@@ -80,6 +153,12 @@ def phone_call_tools(call: Call, outbound: OutboundCalls) -> list[Tool]:
         "ask them first. If you are still on another call, this one follows by itself.",
         run=make_phone_call,
         parameters={
+            "elders_words": {
+                "type": "string",
+                "description": "The two to six words in the elder's latest message that ask for "
+                "this call, agree to it, or answer your question about it, copied exactly as they "
+                "stand. After an [Update], the words from earlier that this call is for.",
+            },
             "who": {
                 "type": "string",
                 "description": "Who to call, e.g. City Hospital reception. "

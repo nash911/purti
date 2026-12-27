@@ -43,7 +43,8 @@ Browser and phone calls run through the same pipeline: caller → Saaras → Sar
 
 **Purti gets a second look at its own work** (`voice_worker/worker/checks.py`). A busy agent overlooks its own mistakes, so a small separate request answers one narrow question, and code acts on the answer:
 
-- **After a search:** is each page really about what the caller asked for? The others are left out.
+- **After a search:** is each page really about what the caller asked for? Others are left out. If only the spelling or the road differs, Purti asks whether that is the place they mean, because names are easily misheard. If the quick search is not enough, a more thorough one follows.
+- **Before phoning, or telling a place something:** Purti has to quote the caller's own words, and code checks that they were really said on this call. So an old wish does not lead to a call, and an old joke does not reach a clinic as a fact.
 - **Before hanging up on a place:** is a question still open, or did they give a time, date or amount that cannot exist? Then Purti clears it up first, or tells the caller that it is uncertain.
 - **After each reply:** did Purti say it would do something without doing it? Then it is told to do it now, or to say honestly that it cannot.
 

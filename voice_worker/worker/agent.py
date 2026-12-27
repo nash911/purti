@@ -1,7 +1,8 @@
 """Purti's reasoning: Sarvam 105B through LiteLLM, as a Pipecat service."""
 
 import inspect
-from collections.abc import AsyncIterator, Callable
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from openai import NotGiven
@@ -11,6 +12,10 @@ from pipecat.services.openai.llm import OpenAILLMService
 
 from purti_shared.config import Settings
 from purti_shared.llm import stream_chat
+
+logger = logging.getLogger(__name__)
+
+_TRIES = 2
 
 
 class LiteLLMService(OpenAILLMService):
@@ -46,7 +51,7 @@ class LiteLLMService(OpenAILLMService):
         messages = params["messages"]
         if self._reminder:
             messages = with_reminder(messages, self._reminder())
-        return _chunks(await stream_chat(self._purti_settings, messages, **options))
+        return _chunks(lambda: stream_chat(self._purti_settings, messages, **options))
 
 
 def with_reminder(messages: list[dict[str, Any]], reminder: str) -> list[dict[str, Any]]:
@@ -61,14 +66,28 @@ def with_reminder(messages: list[dict[str, Any]], reminder: str) -> list[dict[st
     return messages
 
 
-async def _chunks(stream: Any) -> AsyncIterator[ChatCompletionChunk]:
-    """Convert LiteLLM's stream to the types Pipecat expects from OpenAI."""
-    try:
-        async for chunk in stream:
-            yield ChatCompletionChunk.model_validate(chunk.model_dump())
-    finally:
-        # Ends the request early when the elder interrupts.
-        if close := getattr(stream, "aclose", None):
-            result = close()
-            if inspect.isawaitable(result):
-                await result
+async def _chunks(ask: Callable[[], Awaitable[Any]]) -> AsyncIterator[ChatCompletionChunk]:
+    """Convert LiteLLM's stream to the types Pipecat expects from OpenAI.
+
+    Now and then the model returns nothing at all, which would leave the other person in silence.
+    """
+    for _ in range(_TRIES):
+        stream = await ask()
+        answered = False
+        try:
+            async for chunk in stream:
+                converted = ChatCompletionChunk.model_validate(chunk.model_dump())
+                answered = answered or any(
+                    (choice.delta.content or "").strip() or choice.delta.tool_calls
+                    for choice in converted.choices
+                )
+                yield converted
+        finally:
+            # Ends the request early when the elder interrupts.
+            if close := getattr(stream, "aclose", None):
+                result = close()
+                if inspect.isawaitable(result):
+                    await result
+        if answered:
+            return
+        logger.warning("The model returned an empty reply")

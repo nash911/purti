@@ -48,6 +48,11 @@ ARE_YOU_THERE: dict[Language, str] = {
     "hi-IN": "हैलो, क्या आपको मेरी आवाज़ आ रही है?",
     "en-IN": "Hello, can you hear me?",
 }
+TIME_IS_NEARLY_UP: dict[Language, str] = {
+    "kn-IN": "ಈ ಕರೆ ಇನ್ನು ಸುಮಾರು ಒಂದು ನಿಮಿಷದಲ್ಲಿ ಮುಗಿಯುತ್ತದೆ. ಉಳಿದಿದ್ದನ್ನು ಮತ್ತೆ ಕರೆ ಮಾಡಿ ಕೇಳಬಹುದು.",
+    "hi-IN": "यह कॉल अब लगभग एक मिनट में ख़त्म होगी। बाकी बातें आप फिर से कॉल करके पूछ सकते हैं।",
+    "en-IN": "This call will end in about a minute. You can call me again for anything else.",
+}
 TIME_IS_UP: dict[Language, str] = {
     "kn-IN": "ಈ ಕರೆಯ ಸಮಯ ಮುಗಿಯಿತು. ದಯವಿಟ್ಟು ಮತ್ತೆ ಕರೆ ಮಾಡಿ. ನಮಸ್ಕಾರ.",
     "hi-IN": "इस कॉल का समय पूरा हो गया है। कृपया फिर से कॉल कीजिए। नमस्ते।",

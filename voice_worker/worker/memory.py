@@ -78,7 +78,8 @@ async def write_greeting(settings: Settings, known: str, language: Language) -> 
     prompt = (
         "You are Purti, a warm voice companion for Indian seniors, starting a phone call with "
         f"the person described below. Greet them in {LANGUAGE_NAMES[language]}, in its own script, "
-        "respectfully and by name if you know it. If they were waiting for something or asked "
+        "respectfully and by name if you know it. Write any English word in English letters, or it "
+        "is pronounced wrongly. If they were waiting for something or asked "
         "about something last time, mention it in three or four words. End by asking how you can "
         "help. At most 15 words in all. Do not offer anything specific. Never mention health or "
         "medicines: someone else may be listening."
@@ -95,6 +96,7 @@ async def write_greeting(settings: Settings, known: str, language: Language) -> 
 
 
 class _Note(BaseModel):
+    joke_or_impossible: bool
     kind: Literal["fact", "preference", "question_answer", "task", "relationship", "health"]
     content: str
 
@@ -102,6 +104,7 @@ class _Note(BaseModel):
 class _Topic(BaseModel):
     what: str
     reveals_health: bool
+    joke_or_impossible: bool
     finished: bool
 
 
@@ -119,9 +122,12 @@ and an elderly person. Write notes in English that will help Purti in the next c
 each. Never combine two things in one topic.
   - reveals_health: true if the sentence says anything about how the elder feels, or about a \
 symptom, illness, medicine, treatment or emergency. Only asking when a hospital is open does not.
+  - joke_or_impossible: true if the sentence repeats something the elder said as a joke, or that \
+cannot be true, such as an impossible age.
   - finished: true only if it was really completed during the call.
 - new_notes: lasting facts the elder said about themselves, or things they are waiting for. Use \
-kind health for anything about health. Leave out what is already known. Often empty.
+kind health for anything about health. Leave out what is already known. \
+Often empty. Mark joke_or_impossible as above.
 
 Use only what was said. Never write down ID numbers, passwords or bank details.
 
@@ -144,7 +150,11 @@ async def save_takeaways(call: Call, settings: Settings, known: str) -> None:
     except Exception as error:
         logger.warning("Could not summarise a call: %s", type(error).__name__)
         return
-    topics = [topic for topic in takeaways.topics if not topic.reveals_health]
+    topics = [
+        topic
+        for topic in takeaways.topics
+        if not (topic.reveals_health or topic.joke_or_impossible)
+    ]
     await call.store.update(
         "calls",
         {"id": call.id},
@@ -153,10 +163,14 @@ async def save_takeaways(call: Call, settings: Settings, known: str) -> None:
             "tasks_completed": [topic.what for topic in topics if topic.finished],
         },
     )
-    for note in takeaways.new_notes[:5]:
+    serious = [note for note in takeaways.new_notes if not note.joke_or_impossible]
+    for note in serious[:5]:
         # Health details are only ever saved by the `remember` tool, after the elder agrees.
         if note.kind != "health":
-            row = note.model_dump() | {"elder_id": call.elder_id, "source_call_id": call.id}
+            row = note.model_dump(exclude={"joke_or_impossible"}) | {
+                "elder_id": call.elder_id,
+                "source_call_id": call.id,
+            }
             await call.store.insert("memory_notes", row)
 
 

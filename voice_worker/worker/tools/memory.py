@@ -1,6 +1,7 @@
 """Lets the agent remember, look back and forget."""
 
 import asyncio
+import re
 
 from ..state import Call
 from .registry import Result, Tool
@@ -16,6 +17,9 @@ NOTE_KINDS = [
     "other",
 ]
 
+_WORDS_IN_A_NAME = 5
+_NOT_ONLY_A_NAME = re.compile(r"\b(?:name|is|called|elder)\b", re.I)
+
 
 def memory_tools(call: Call) -> list[Tool]:
     """Empty for callers with a hidden number, since there is nobody to remember."""
@@ -30,6 +34,9 @@ def memory_tools(call: Call) -> list[Tool]:
                 "if you may remember this, and say they can ask you to forget it any time."
             }
         if kind == "name":
+            # This becomes how Purti addresses them, and what places are told.
+            if len(content.split()) > _WORDS_IN_A_NAME or _NOT_ONLY_A_NAME.search(content):
+                return {"error": "Not saved. Give only the name itself, without other words."}
             await store.update("elders", {"id": call.elder_id}, {"full_name": content[:80]})
             return {"saved": True, "advice": "Use this name from now on, and go on helping."}
         note = {**elder, "kind": kind, "content": content, "source_call_id": call.id}
@@ -91,7 +98,11 @@ def memory_tools(call: Call) -> list[Tool]:
             "health, and needs the elder's permission first.",
             run=remember,
             parameters={
-                "content": {"type": "string", "description": "One short sentence in English"},
+                "content": {
+                    "type": "string",
+                    "description": "One short sentence in "
+                    "English. For kind name, only the name itself.",
+                },
                 "kind": {"type": "string", "enum": NOTE_KINDS},
                 "elder_agreed": {
                     "type": "boolean",
