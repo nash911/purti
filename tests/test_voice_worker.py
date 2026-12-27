@@ -1,23 +1,25 @@
-import asyncio
 import io
 import wave
 from uuid import uuid4
 
+import numpy as np
 import pytest
 from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 from pipecat.frames.frames import (
+    InputAudioRawFrame,
     InterruptionFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
+    OutputAudioRawFrame,
     TranscriptionFrame,
     TTSAudioRawFrame,
     TTSUpdateSettingsFrame,
 )
 from pipecat.processors.filters.identity_filter import IdentityFilter
 from pipecat.processors.frame_processor import FrameDirection
-from pipecat.tests.utils import run_test
+from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transports.base_transport import BaseTransport
 
 from purti_shared.config import Settings
@@ -34,7 +36,7 @@ from worker.pipeline import (
     build_stt,
     build_tts,
 )
-from worker.recordings import build_recorder
+from worker.recordings import Recorder
 from worker.state import Call
 
 
@@ -252,24 +254,51 @@ def test_missing_key_is_explained():
         build_stt(Settings(), PHONE_AUDIO, "kn-IN")
 
 
-async def test_a_recording_is_saved_in_parts_and_never_after_forgetting(settings):
-    saved, deleted = {}, []
+class Storage:
+    def __init__(self, call, forget_after=99):
+        self.saved, self.deleted, self._call, self._last = {}, [], call, forget_after
 
-    class Storage:
-        async def save(self, path, audio):
-            saved[path] = audio
-            call.forget = len(saved) == 2
+    async def save(self, path, audio):
+        with wave.open(io.BytesIO(audio)) as wav:
+            assert (wav.getnchannels(), wav.getframerate()) == (2, 16000)
+            samples = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")
+        self.saved[path] = samples.reshape(-1, 2)
+        self._call.forget = len(self.saved) == self._last
 
-        async def delete_all(self, elder_id):
-            deleted.append(elder_id)
+    async def delete_all(self, elder_id):
+        self.deleted.append(elder_id)
 
+
+def sound(kind, milliseconds, value):
+    audio = np.full(16 * milliseconds, value, dtype="<i2").tobytes()
+    return kind(audio=audio, sample_rate=16000, num_channels=1)
+
+
+async def test_late_audio_leaves_no_gaps_in_a_recording():
     call = Call("c", "s", "en-IN", ResilientStore(None), "e")
-    recorder = build_recorder(call, Storage())
-    for part in (1, 2, 3):
-        await recorder._call_event_handler("on_audio_data", b"\0" * 64, 16000, 2)
-        await asyncio.sleep(0.01)
+    storage = Storage(call)
+    late = [sound(InputAudioRawFrame, 100, 500) for _ in range(6)]
+    frames = [
+        late[0],
+        SleepFrame(sleep=0.5),
+        *late[1:],  # Held up on the way, then all at once.
+        sound(OutputAudioRawFrame, 100, 900),
+    ]
+    await run_test(Recorder(call, storage), frames_to_send=frames)
+    await call.finish_saving()
+    caller, purti = storage.saved["e/c-01.wav"].T
+    assert np.all(caller[: 16 * 600] == 500)
+    assert 16 * 450 < np.argmax(purti) < 16 * 700  # Where it was played.
+
+
+async def test_recordings_are_saved_in_parts_and_never_after_forgetting(monkeypatch):
+    monkeypatch.setattr("worker.recordings._PART_BYTES", 3200)
+    call = Call("c", "s", "en-IN", ResilientStore(None), "e")
+    storage = Storage(call, forget_after=2)
+    recorder = Recorder(call, storage)
+    recorder._caller.extend(bytes(8000))
+    for _ in range(3):
+        recorder._save_part(3200)
         await call.finish_saving()
-        assert len(saved) == min(part, 2)
-    assert list(saved) == ["e/c-01.wav", "e/c-02.wav"] and deleted == ["e"]
-    with wave.open(io.BytesIO(saved["e/c-01.wav"])) as wav:
-        assert (wav.getnchannels(), wav.getframerate(), wav.getnframes()) == (2, 16000, 16)
+    assert list(storage.saved) == ["e/c-01.wav", "e/c-02.wav"]
+    assert storage.deleted == ["e"]

@@ -3,10 +3,19 @@
 import asyncio
 import io
 import logging
+import time
 import wave
 
 import httpx
-from pipecat.processors.audio.audio_buffer_processor import AudioBufferProcessor
+from pipecat.audio.utils import create_stream_resampler, interleave_stereo_audio
+from pipecat.frames.frames import (
+    CancelFrame,
+    EndFrame,
+    Frame,
+    InputAudioRawFrame,
+    OutputAudioRawFrame,
+)
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
 from purti_shared.config import Settings
 
@@ -17,6 +26,8 @@ logger = logging.getLogger(__name__)
 BUCKET = "call-recordings"
 _SAMPLE_RATE = 16000
 _PART_SECONDS = 60  # Short parts keep files small, and little is lost if a call breaks off.
+_PART_BYTES = _SAMPLE_RATE * 2 * _PART_SECONDS
+_JITTER_BYTES = _SAMPLE_RATE * 2 // 5  # A smaller gap in the audio sent is not a pause.
 _ATTEMPTS = 3
 
 
@@ -50,24 +61,64 @@ def create_recordings(settings: Settings) -> Recordings | None:
     return Recordings(settings.supabase_url, settings.supabase_service_role_key.get_secret_value())
 
 
-def build_recorder(call: Call, recordings: Recordings) -> AudioBufferProcessor:
-    """Record the caller on the left and Purti on the right. Goes after the transport output."""
-    recorder = AudioBufferProcessor(
-        sample_rate=_SAMPLE_RATE,
-        num_channels=2,
-        buffer_size=_SAMPLE_RATE * 2 * _PART_SECONDS,
-        auto_start_recording=True,
-    )
-    parts = 0
+class Recorder(FrameProcessor):
+    """Records the caller on the left and Purti on the right. Goes after the transport output.
 
-    @recorder.event_handler("on_audio_data")
-    async def on_audio(_recorder, audio: bytes, sample_rate: int, channels: int) -> None:
-        nonlocal parts
-        parts += 1
-        path = f"{call.elder_id}/{call.id}-{parts:02}.wav"
-        call.save(_save(call, recordings, path, _wav(audio, sample_rate, channels)))
+    Pipecat's own recorder adds silence whenever the caller's audio arrives late, which leaves
+    gaps inside words. A browser sends every moment of sound, only sometimes late, so here it is
+    simply joined up. Purti's audio is placed at the time it was played.
+    """
 
-    return recorder
+    def __init__(self, call: Call, recordings: Recordings):
+        super().__init__()
+        self._call, self._recordings = call, recordings
+        self._caller, self._purti = bytearray(), bytearray()
+        self._resample_caller, self._resample_purti = (
+            create_stream_resampler(),
+            create_stream_resampler(),
+        )
+        self._started: float | None = None
+        self._saved_bytes = self._parts = 0
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        if isinstance(frame, InputAudioRawFrame):
+            audio = await self._resample_caller.resample(
+                frame.audio, frame.sample_rate, _SAMPLE_RATE
+            )
+            if self._started is None:
+                self._started = time.monotonic()
+            self._caller.extend(audio)
+            if len(self._caller) >= _PART_BYTES:
+                self._save_part(_PART_BYTES)
+        elif isinstance(frame, OutputAudioRawFrame) and self._started is not None:
+            audio = await self._resample_purti.resample(
+                frame.audio, frame.sample_rate, _SAMPLE_RATE
+            )
+            now = int((time.monotonic() - self._started) * _SAMPLE_RATE) * 2 - self._saved_bytes
+            if now - len(self._purti) > _JITTER_BYTES:
+                self._purti.extend(bytes(now - len(self._purti)))
+            self._purti.extend(audio)
+        elif isinstance(frame, EndFrame | CancelFrame):
+            self._save_the_rest()
+        await self.push_frame(frame, direction)
+
+    async def cleanup(self) -> None:
+        self._save_the_rest()
+        await super().cleanup()
+
+    def _save_the_rest(self) -> None:
+        while self._caller or self._purti:
+            self._save_part(min(_PART_BYTES, max(len(self._caller), len(self._purti))))
+
+    def _save_part(self, size: int) -> None:
+        sides = [bytes(side[:size]).ljust(size, b"\0") for side in (self._caller, self._purti)]
+        del self._caller[:size], self._purti[:size]
+        self._saved_bytes += size
+        self._parts += 1
+        path = f"{self._call.elder_id}/{self._call.id}-{self._parts:02}.wav"
+        audio = interleave_stereo_audio(*sides)
+        self._call.save(_save(self._call, self._recordings, path, _wav(audio, _SAMPLE_RATE, 2)))
 
 
 async def _save(call: Call, recordings: Recordings, path: str, audio: bytes) -> None:

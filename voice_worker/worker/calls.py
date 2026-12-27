@@ -31,7 +31,7 @@ from .language import SUPPORTED
 from .memory import forget_elder, visitor_elder, visitor_id, what_is_remembered
 from .outbound import OutboundCalls
 from .pipeline import BROWSER_AUDIO, PHONE_AUDIO
-from .recordings import Recordings, build_recorder
+from .recordings import Recorder, Recordings
 from .session import run_elder_call, run_outbound_call
 from .state import Call
 
@@ -126,7 +126,7 @@ async def browser_call(websocket: WebSocket, session_id: str, language: str = "k
         recorder = None
         if recordings := state.recordings:
             call.delete_recordings = partial(recordings.delete_all, call.elder_id)
-            recorder = build_recorder(call, recordings) if settings.record_calls else None
+            recorder = Recorder(call, recordings) if settings.record_calls else None
         state.browser_calls[call.id] = call
         try:
             await run_elder_call(
