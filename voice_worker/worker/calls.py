@@ -3,7 +3,6 @@
 import asyncio
 import json
 import logging
-import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -19,7 +18,6 @@ from pipecat.transports.websocket.fastapi import (
     FastAPIWebsocketParams,
     FastAPIWebsocketTransport,
 )
-from starlette.datastructures import State
 
 from purti_shared.config import Settings
 from purti_shared.db import ResilientStore
@@ -28,17 +26,17 @@ from purti_shared.stream_tokens import is_valid_stream_token
 
 from .browser_audio import BrowserSerializer
 from .language import SUPPORTED
-from .memory import forget_elder, visitor_elder, visitor_id, what_is_remembered
+from .memory import forget_elder, visitor_elder, what_is_remembered
 from .outbound import OutboundCalls
 from .pipeline import BROWSER_AUDIO, PHONE_AUDIO
 from .recordings import Recorder, Recordings
 from .session import run_elder_call, run_outbound_call
 from .state import Call
+from .visitors import SESSION_ID, calls_of, visitor_of
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-_SESSION_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")
 _HANDSHAKE_SECONDS = 10
 _NAME_SECONDS = 3
 
@@ -50,11 +48,11 @@ _BUSY = 1013
 @router.get("/visitors/{session_id}")
 async def visitor(request: Request, response: Response, session_id: str) -> dict[str, str | bool]:
     """What the page needs to know about a browser. Its random session id is the only key."""
-    elder_id = _visitor(request, session_id)
+    elder_id = visitor_of(request, session_id)
     name, remembered = await what_is_remembered(request.app.state.store, elder_id)
     # The last call may still be saving.
     talking = any(
-        call.transcript and not call.forget for call in _calls_of(request.app.state, elder_id)
+        call.transcript and not call.forget for call in calls_of(request.app.state, elder_id)
     )
     response.headers["Cache-Control"] = "no-store"
     state = request.app.state
@@ -64,8 +62,8 @@ async def visitor(request: Request, response: Response, session_id: str) -> dict
 
 @router.delete("/visitors/{session_id}", status_code=204)
 async def forget_visitor(request: Request, session_id: str) -> None:
-    elder_id = _visitor(request, session_id)
-    for call in _calls_of(request.app.state, elder_id):
+    elder_id = visitor_of(request, session_id)
+    for call in calls_of(request.app.state, elder_id):
         call.forget = True  # So that a call that is still saving adds nothing afterwards.
         call.name = ""
         call.transcript.clear()
@@ -80,21 +78,23 @@ async def forget_visitor(request: Request, session_id: str) -> None:
             raise HTTPException(503, "Some recordings could not be deleted yet") from None
 
 
-def _visitor(request: Request, session_id: str) -> str:
-    if not _SESSION_ID.fullmatch(session_id):
-        raise HTTPException(404)
-    return visitor_id(request.app.state.settings, session_id)
-
-
-def _calls_of(state: State, elder_id: str) -> list[Call]:
-    return [call for call in state.browser_calls.values() if call.elder_id == elder_id]
+@router.websocket("/ws/panel/{session_id}")
+async def panel(websocket: WebSocket, session_id: str) -> None:
+    """Everything that happens for this visitor, as it happens."""
+    state = websocket.app.state
+    origin = websocket.headers.get("origin")
+    if origin not in state.settings.web_origins or not SESSION_ID.fullmatch(session_id):
+        await websocket.close(_REJECTED)
+        return
+    await websocket.accept()
+    await state.panels.serve(session_id, websocket)
 
 
 @router.websocket("/ws/voice/{session_id}")
 async def browser_call(websocket: WebSocket, session_id: str, language: str = "kn-IN") -> None:
     settings: Settings = websocket.app.state.settings
     store: ResilientStore = websocket.app.state.store
-    if websocket.headers.get("origin") not in settings.web_origins or not _SESSION_ID.fullmatch(
+    if websocket.headers.get("origin") not in settings.web_origins or not SESSION_ID.fullmatch(
         session_id
     ):
         await websocket.close(_REJECTED)
@@ -110,6 +110,7 @@ async def browser_call(websocket: WebSocket, session_id: str, language: str = "k
             language=_supported(language),
             store=store,
             elder_id=await visitor_elder(store, settings, session_id, name),
+            panels=websocket.app.state.panels,
         )
         await store.insert(
             "calls",
@@ -193,6 +194,7 @@ async def phone_call(websocket: WebSocket, call_id: UUID) -> None:
             language=_supported(parameters.get("language")),
             store=store,
             elder_id=parameters.get("elder_id"),
+            panels=websocket.app.state.panels,
         )
         await run_elder_call(call, transport, PHONE_AUDIO, settings, outbound)
 

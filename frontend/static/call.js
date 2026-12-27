@@ -1,3 +1,7 @@
+import { stopReading } from "/notices.js";
+import { allowSound, clearPanel } from "/panel.js";
+import { sessionId, visitorRequest, voiceUrl } from "/session.js";
+
 const PLAYBACK_RATE = 24000;
 
 const button = document.getElementById("call");
@@ -6,22 +10,28 @@ const nameInput = document.getElementById("name");
 const recordedNotice = document.getElementById("recorded");
 const forgetButton = document.getElementById("forget");
 const callStatus = document.getElementById("call-status");
-const transcript = document.getElementById("transcript");
+const examples = document.getElementById("examples");
 
 let call = null;
 let visitor = { name: "", remembered: false, recorded: false };
 
-const voiceUrl = (window.PURTI_CONFIG?.PUBLIC_VOICE_WS_URL || "ws://localhost:8001").replace(/\/$/, "");
-
-// Kept in this browser, so Purti remembers a returning visitor and nobody else can see it.
-function sessionId() {
-  let id = localStorage.getItem("purti-session");
-  if (!id) {
-    id = crypto.randomUUID();
-    localStorage.setItem("purti-session", id);
-  }
-  return id;
-}
+const EXAMPLES = {
+  "kn-IN": [
+    "ಪಿಂಚಣಿ ಬಗ್ಗೆ ಒಂದು ಪತ್ರ ಬಂದಿದೆ, ಅದನ್ನ ವಿವರಿಸ್ತೀರಾ?",
+    "ನಾಳೆ ಸಂಜೆ ಬೆಂಗಳೂರಿನಿಂದ ಮೈಸೂರಿಗೆ ಯಾವ ಟ್ರೈನ್ ಇದೆ?",
+    "ಆಸ್ಪತ್ರೆಗೆ ಫೋನ್ ಮಾಡಿ, ಕಣ್ಣಿನ ಡಾಕ್ಟರ್ ಯಾವಾಗ ಇರ್ತಾರೆ ಅಂತ ಕೇಳಿ.",
+  ],
+  "hi-IN": [
+    "पेंशन के बारे में एक चिट्ठी आई है, समझा दीजिए।",
+    "कल शाम बेंगलुरु से मैसूर कौन सी ट्रेन है?",
+    "अस्पताल में फ़ोन करके पूछिए, आँखों के डॉक्टर कब मिलेंगे।",
+  ],
+  "en-IN": [
+    "I got a letter about my pension. Can you explain it?",
+    "Which trains go from Bengaluru to Mysuru tomorrow evening?",
+    "Call the hospital and ask when the eye doctor is in.",
+  ],
+};
 
 class Call {
   async start(language, name) {
@@ -54,7 +64,6 @@ class Call {
 
   handleMessage(message) {
     if (message.type === "clear") this.stopPlayback();
-    if (message.type === "transcript") addLine(message);
   }
 
   play(data) {
@@ -89,23 +98,6 @@ class Call {
   }
 }
 
-function addLine({ speaker, text, language }) {
-  const line = document.createElement("li");
-  const name = document.createElement("span");
-  name.className = "speaker";
-  name.textContent = speaker === "agent" ? "Purti" : "You";
-  const words = document.createElement("span");
-  words.lang = language;
-  words.textContent = text;
-  line.append(name, words);
-  transcript.append(line);
-  line.scrollIntoView({ block: "nearest" });
-}
-
-function visitorRequest(method) {
-  return fetch(`${voiceUrl.replace(/^ws/, "http")}/visitors/${sessionId()}`, { method });
-}
-
 // The name can be typed until Purti knows it. "Forget Me" makes it possible again.
 function showVisitor() {
   const busy = call !== null;
@@ -118,7 +110,7 @@ function showVisitor() {
 
 async function loadVisitor() {
   try {
-    const response = await visitorRequest("GET");
+    const response = await visitorRequest();
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     visitor = await response.json();
     if (!visitor.remembered) nameInput.value = "";
@@ -132,7 +124,7 @@ async function forgetMe() {
   if (!confirm("Delete everything Purti remembers about you? This cannot be undone.")) return;
   forgetButton.disabled = true;
   try {
-    const response = await visitorRequest("DELETE");
+    const response = await visitorRequest("", { method: "DELETE" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
   } catch (error) {
     console.error("Could not forget the visitor:", error);
@@ -142,7 +134,7 @@ async function forgetMe() {
   }
   visitor = { ...visitor, name: "", remembered: false };
   nameInput.value = "";
-  transcript.replaceChildren();
+  clearPanel();
   callStatus.textContent = "Purti has forgotten you.";
   showVisitor();
   nameInput.focus();
@@ -151,7 +143,8 @@ async function forgetMe() {
 async function startCall() {
   button.disabled = true;
   languageSelect.disabled = true;
-  transcript.replaceChildren();
+  stopReading();
+  allowSound();
   callStatus.textContent = "Connecting…";
   call = new Call();
   showVisitor();
@@ -182,4 +175,33 @@ function endCall(message) {
 
 button.addEventListener("click", () => (call ? endCall("Call ended.") : startCall()));
 forgetButton.addEventListener("click", forgetMe);
+document.addEventListener("purti:remembered", loadVisitor);
+languageSelect.addEventListener("change", showExamples);
+
+function showExamples() {
+  examples.lang = languageSelect.value;
+  examples.replaceChildren(
+    ...EXAMPLES[languageSelect.value].map((example) => {
+      const item = document.createElement("li");
+      item.textContent = example;
+      return item;
+    }),
+  );
+}
+
+// Purti itself answers at any hour. Only its calls to other places have opening hours.
+function showWindow() {
+  const config = window.PURTI_CONFIG || {};
+  const start = config.DEMO_WINDOW_START_IST || "12:00";
+  const end = config.DEMO_WINDOW_END_IST || "00:00";
+  const now = new Date().toLocaleTimeString("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit" });
+  const open = end === "00:00" ? now >= start : start <= end ? now >= start && now < end : now >= start || now < end;
+  const name = (time) => ({ "00:00": "midnight", "12:00": "12 noon" })[time] || time;
+  document.getElementById("window").textContent =
+    `Talk to Purti any time. It can phone clinics and shops from ${name(start)} to ${name(end)}, Indian time: ${open ? "open now" : "closed now"}.`;
+}
+
+showExamples();
+showWindow();
+setInterval(showWindow, 60000);
 loadVisitor();

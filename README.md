@@ -6,7 +6,7 @@ Built for the Sarvam Year-End Hackathon 2026, "Stop Procrastinating" track.
 
 Official notices, clinic calls and travel checks get put off because apps and English forms are exhausting. Purti takes a spoken request in Kannada, Hindi, Indian English or a mix of them, then explains the notice, looks up the answer or makes the phone call.
 
-> **Status:** in development. Purti can talk in the browser or by phone, search the web, phone a place for you, explain a notice you read aloud, and remember you between calls. The live demo panel, callbacks and document uploads come next.
+> **Status:** in development. Purti can talk in the browser or by phone, search the web, phone a place for you, explain a notice you read aloud or share on the page, and remember you between calls. A live view shows what it is doing. Callbacks come next.
 
 ## How it is built
 
@@ -27,6 +27,7 @@ Official notices, clinic calls and travel checks get put off because apps and En
 | Sarvam 105B (`sarvam-105b`, through LiteLLM) | Deciding what to say and which tools to use |
 | Bulbul (`bulbul:v4-flash`) | Speaking, with one voice in all three languages |
 | Sarvam Translate (`sarvam-translate:v1`) | Translating official notices |
+| Document AI (Parse) | Reading PDFs and photos of notices |
 
 Browser and phone calls run through the same pipeline: caller → Saaras → Sarvam 105B → Bulbul → caller. Purti follows the caller between Kannada, Hindi and English during a call, waits through pauses, and stops when interrupted.
 
@@ -44,6 +45,10 @@ Browser and phone calls run through the same pipeline: caller → Saaras → Sar
 - **It asks before remembering health details.** Saving them is refused unless Purti has asked a question and the caller has answered.
 - **Recordings are private.** Browser calls are recorded while `RECORD_CALLS` is on, and the page says so. The places Purti phones are not recorded. "Forget Me" deletes recordings too.
 - **Memories stay private.** Each browser has its own memory, which starts empty. Purti uses the name typed on the page, or asks for it, and callers with a hidden number are never remembered. Saying "forget me", or pressing the "Forget Me" button, deletes everything saved, including past transcripts.
+
+**Notices can be shared on the page,** as a file, a link or one of three made-up samples. This stands in for the email inbox that the real product would connect to. Purti says what the notice asks for, by when, and what happens otherwise. During a call it brings up the notice by itself and answers questions about it. Links can only lead to public addresses, never into our own network (`voice_worker/worker/web_pages.py`).
+
+**The live view** (`voice_worker/worker/panel.py`) shows each visitor their own conversation, what Purti looks up, and both sides of its phone calls, which they can also hear.
 
 **Purti works on two calls at once.** While it is on the phone with a clinic or shop, it can put them on hold, ask the caller something, and carry on with the same call. They hold for as long as the caller is taking part. If an answer comes too late, Purti phones the place back.
 

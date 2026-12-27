@@ -9,29 +9,81 @@
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-  <main>
+  <header>
     <h1>Purti</h1>
     <p class="tagline">Get everyday tasks done, just by talking.</p>
-    <p>Purti is a voice assistant for Indian seniors. It explains official notices, looks things up and makes phone calls, in Kannada, Hindi and Indian English.</p>
-    <div class="call">
-      <label for="language">Language to start in</label>
-      <select id="language">
-        <option value="kn-IN">ಕನ್ನಡ</option>
-        <option value="hi-IN">हिन्दी</option>
-        <option value="en-IN">English</option>
-      </select>
-      <label for="name">Name (Optional)</label>
-      <input id="name" type="text" maxlength="60" autocomplete="name" disabled>
-      <button id="call" type="button">Call the agent</button>
-      <p id="recorded" class="status" hidden>Calls are recorded. “Forget Me” deletes your recordings.</p>
-      <p id="call-status" role="status"></p>
-      <button id="forget" type="button" class="quiet" hidden>Forget Me</button>
+    <p class="about">A voice assistant for Indian seniors. It explains official notices, looks things up and makes phone calls, in Kannada, Hindi and Indian English.</p>
+  </header>
+
+  <main>
+    <div class="controls">
+      <section class="card call" aria-labelledby="call-title">
+        <h2 id="call-title">Talk to Purti</h2>
+        <div class="fields">
+          <div>
+            <label for="language">Language to start in</label>
+            <select id="language">
+              <option value="kn-IN">ಕನ್ನಡ</option>
+              <option value="hi-IN">हिन्दी</option>
+              <option value="en-IN">English</option>
+            </select>
+          </div>
+          <div>
+            <label for="name">Name (Optional)</label>
+            <input id="name" type="text" maxlength="60" autocomplete="name" disabled>
+          </div>
+        </div>
+        <button id="call" type="button">Call the agent</button>
+        <p id="call-status" role="status"></p>
+        <div class="examples">
+          <h3>Try saying</h3>
+          <ul id="examples"></ul>
+          <p class="note">These are only examples. Ask for anything.</p>
+        </div>
+        <p id="window" class="note"></p>
+      </section>
+
+      <section class="card" aria-labelledby="notices-title">
+        <h2 id="notices-title">Show Purti a notice</h2>
+        <p class="banner">This upload/link simulates the agent's email inbox connection in the real product.</p>
+        <div id="samples" class="samples">
+          <button type="button" class="quiet" data-sample="pension_notice">Try sample: pension life certificate</button>
+          <button type="button" class="quiet" data-sample="insurance_renewal">Try sample: health insurance renewal</button>
+          <button type="button" class="quiet" data-sample="property_tax_notice">Try sample: property tax demand</button>
+        </div>
+        <label for="file">Or choose a PDF or photo (up to 10 MB)</label>
+        <input id="file" type="file" accept="application/pdf,image/png,image/jpeg">
+        <form id="link-form">
+          <label for="link">Or paste a link to a notice</label>
+          <div class="with-button">
+            <input id="link" type="url" placeholder="https://" maxlength="2000" required>
+            <button type="submit" class="quiet">Open</button>
+          </div>
+        </form>
+        <p class="note">Please do not share real personal papers.</p>
+        <p id="notice-status" role="status"></p>
+      </section>
+
+      <section class="privacy" aria-label="Your data">
+        <p id="recorded" class="note" hidden>Calls are recorded. “Forget Me” deletes your recordings, notices and everything else.</p>
+        <button id="forget" type="button" class="quiet" hidden>Forget Me</button>
+        <p class="note" id="status" role="status">Checking service…</p>
+      </section>
     </div>
-    <ol id="transcript" aria-label="Conversation"></ol>
-    <p class="status" id="status" role="status">Checking service…</p>
+
+    <section class="card live" aria-labelledby="live-title">
+      <div class="live-head">
+        <h2 id="live-title">Live view</h2>
+        <button id="listen" type="button" class="quiet" aria-pressed="true" hidden>Mute phone call</button>
+      </div>
+      <p id="phone" class="phone" data-state="idle" role="status">No phone call at the moment</p>
+      <ol id="events" aria-label="What is happening"></ol>
+      <p id="empty" class="note">The conversation appears here, with everything Purti looks up and every call it makes. When Purti phones a place, you can listen in.</p>
+    </section>
   </main>
   <script src="/config.js"></script>
   <script src="/app.js"></script>
   <script src="/call.js" type="module"></script>
+  <script src="/notices.js" type="module"></script>
 </body>
 </html>

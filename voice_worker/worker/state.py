@@ -14,6 +14,8 @@ from purti_shared.db import ResilientStore
 from purti_shared.events import record_event
 from purti_shared.models import CallEvent, EventType, Language, Speaker
 
+from .panel import Panels
+
 # When both people are in one room, each phone picks up what Purti says on the other.
 _ECHO_SECONDS = 15
 _ECHO_WORDS = 4
@@ -29,6 +31,7 @@ class Call:
     language: Language  # What the other person is speaking now.
     store: ResilientStore
     elder_id: str | None = None
+    panels: Panels | None = None  # Shows the visitor what happens on this call.
     # Deletes the recordings of their calls, if there can be any.
     delete_recordings: Callable[[], Awaitable[None]] | None = None
     name: str = ""  # What to call the elder, once it is known.
@@ -194,6 +197,8 @@ class Call:
             language=language,
             payload=payload or {},
         )
+        if self.panels:
+            self.panels.show(self.session_id, event.model_dump(mode="json"))
         self.save(record_event(self.store, event))
 
     def save(self, write: Coroutine[Any, Any, Any]) -> None:

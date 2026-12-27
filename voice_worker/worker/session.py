@@ -43,6 +43,7 @@ from .language import (
 )
 from .memory import load_context, save_takeaways, write_greeting
 from .outbound import Errand, OutboundCall, OutboundCalls
+from .panel import Relay
 from .pipeline import AudioFormat, CallPipeline, Pauses, build_pipeline
 from .state import Call, in_english_letters
 from .tasks import update_tasks
@@ -336,6 +337,7 @@ async def run_outbound_call(
         store=parent.store,
         elder_id=parent.elder_id,
         other_line=parent,
+        panels=parent.panels,
     )
     parent.other_line = outbound.line = call
     outbound.answered.set()
@@ -367,6 +369,7 @@ async def run_outbound_call(
             THIRD_PARTY,
             speak_first,
             pauses=_THIRD_PARTY_PAUSES,
+            recorder=Relay(parent.panels, parent.session_id) if parent.panels else None,
         )
     finally:
         for watcher in watchers:
@@ -833,6 +836,8 @@ async def _converse(
         call.last_heard = time.monotonic()
         call.news_came = False
         call.heard(parts.language.language)
+        if roles is THIRD_PARTY:
+            call.spoke(message.content)  # The elder hears this too, so it can echo on their line.
         await record(roles.heard, roles.other, message.content, call.language)
         if roles is ELDER:
             call.save(update_tasks(call, settings))
@@ -867,7 +872,8 @@ async def _converse(
         await worker.cancel()
 
     status = "failed"
-    call.record("call_started", "system")
+    line = {"third_party": roles is THIRD_PARTY}
+    call.record("call_started", "system", payload=line)
     try:
         runner = WorkerRunner(handle_sigint=False)
         await runner.add_workers(worker)
@@ -877,7 +883,7 @@ async def _converse(
         if language_check:
             language_check.cancel()
         call.notify = call.say = call.quiet = None
-        call.record("call_ended", "system")
+        call.record("call_ended", "system", payload=line)
         await call.finish_saving()
         forget = call.forget or (roles is THIRD_PARTY and call.other_line.forget)
         await call.store.update(

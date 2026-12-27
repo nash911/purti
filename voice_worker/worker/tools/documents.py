@@ -1,5 +1,7 @@
 """Explains an official notice that the elder reads aloud."""
 
+from datetime import UTC, datetime
+
 from purti_shared.config import Settings
 from purti_shared.documents import LANGUAGE_NAMES, explain_notice
 
@@ -24,6 +26,7 @@ def explain_document_tool(call: Call, settings: Settings) -> Tool:
                     "deadline_text": explanation.deadline,
                     "target_language": explain_in,
                     "status": "explained",
+                    "created_at": datetime.now(UTC).isoformat(),
                 },
             )
         )

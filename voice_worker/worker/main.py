@@ -13,7 +13,10 @@ from purti_shared.config import Settings, get_settings
 from purti_shared.db import ResilientStore, create_store
 
 from .calls import router
+from .notices import Limits
+from .notices import router as notices
 from .outbound import OutboundCalls
+from .panel import Panels
 from .recordings import create_recordings
 
 
@@ -39,12 +42,18 @@ def create_app(settings: Settings | None = None, store: ResilientStore | None = 
     app.state.store = store
     app.state.active_calls = 0
     app.state.browser_calls = {}
+    app.state.panels = Panels()
+    app.state.notice_limits = Limits()
     app.state.recordings = create_recordings(settings)
     app.state.outbound = OutboundCalls(settings)
     app.add_middleware(
-        CORSMiddleware, allow_origins=settings.web_origins, allow_methods=["GET", "DELETE"]
+        CORSMiddleware,
+        allow_origins=settings.web_origins,
+        allow_methods=["GET", "POST", "DELETE"],
+        allow_headers=["Content-Type"],
     )
     app.include_router(router)
+    app.include_router(notices)
 
     @app.get("/health")
     async def health() -> dict[str, str]:
