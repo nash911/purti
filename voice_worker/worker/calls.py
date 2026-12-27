@@ -1,6 +1,7 @@
 """WebSocket endpoints that carry the audio of browser and phone calls."""
 
 import asyncio
+import json
 import logging
 import re
 from collections.abc import AsyncIterator
@@ -8,7 +9,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from pipecat.runner.utils import parse_telephony_websocket
 from pipecat.serializers.base_serializer import FrameSerializer
 from pipecat.serializers.twilio import TwilioFrameSerializer
@@ -16,6 +17,7 @@ from pipecat.transports.websocket.fastapi import (
     FastAPIWebsocketParams,
     FastAPIWebsocketTransport,
 )
+from starlette.datastructures import State
 
 from purti_shared.config import Settings
 from purti_shared.db import ResilientStore
@@ -24,7 +26,7 @@ from purti_shared.stream_tokens import is_valid_stream_token
 
 from .browser_audio import BrowserSerializer
 from .language import SUPPORTED
-from .memory import visitor_elder
+from .memory import forget_elder, visitor_elder, visitor_id, what_is_remembered
 from .outbound import OutboundCalls
 from .pipeline import BROWSER_AUDIO, PHONE_AUDIO
 from .session import run_elder_call, run_outbound_call
@@ -35,10 +37,45 @@ router = APIRouter()
 
 _SESSION_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")
 _HANDSHAKE_SECONDS = 10
+_NAME_SECONDS = 3
 
 # WebSocket close codes
 _REJECTED = 1008
 _BUSY = 1013
+
+
+@router.get("/visitors/{session_id}")
+async def visitor(request: Request, response: Response, session_id: str) -> dict[str, str | bool]:
+    """What the page needs to know about a browser. Its random session id is the only key."""
+    elder_id = _visitor(request, session_id)
+    name, remembered = await what_is_remembered(request.app.state.store, elder_id)
+    # The last call may still be saving.
+    talking = any(
+        call.transcript and not call.forget for call in _calls_of(request.app.state, elder_id)
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return {"name": name, "remembered": remembered or talking}
+
+
+@router.delete("/visitors/{session_id}", status_code=204)
+async def forget_visitor(request: Request, session_id: str) -> None:
+    elder_id = _visitor(request, session_id)
+    for call in _calls_of(request.app.state, elder_id):
+        call.forget = True  # So that a call that is still saving adds nothing afterwards.
+        call.name = ""
+        call.transcript.clear()
+        call.journal.clear()
+    await forget_elder(request.app.state.store, elder_id)
+
+
+def _visitor(request: Request, session_id: str) -> str:
+    if not _SESSION_ID.fullmatch(session_id):
+        raise HTTPException(404)
+    return visitor_id(request.app.state.settings, session_id)
+
+
+def _calls_of(state: State, elder_id: str) -> list[Call]:
+    return [call for call in state.browser_calls.values() if call.elder_id == elder_id]
 
 
 @router.websocket("/ws/voice/{session_id}")
@@ -54,12 +91,13 @@ async def browser_call(websocket: WebSocket, session_id: str, language: str = "k
     async with _call_slot(websocket) as available:
         if not available:
             return
+        name = await _typed_name(websocket)
         call = Call(
             id=str(uuid4()),
             session_id=session_id,
             language=_supported(language),
             store=store,
-            elder_id=await visitor_elder(store, settings, session_id),
+            elder_id=await visitor_elder(store, settings, session_id, name),
         )
         await store.insert(
             "calls",
@@ -72,7 +110,22 @@ async def browser_call(websocket: WebSocket, session_id: str, language: str = "k
             },
         )
         transport = _transport(websocket, BrowserSerializer(), settings)
-        await run_elder_call(call, transport, BROWSER_AUDIO, settings, websocket.app.state.outbound)
+        state = websocket.app.state
+        state.browser_calls[call.id] = call
+        try:
+            await run_elder_call(call, transport, BROWSER_AUDIO, settings, state.outbound)
+        finally:
+            del state.browser_calls[call.id]
+
+
+async def _typed_name(websocket: WebSocket) -> str:
+    """The page's first message carries the name, since addresses end up in logs."""
+    try:
+        async with asyncio.timeout(_NAME_SECONDS):
+            first = await websocket.receive()
+        return str(json.loads(first["text"])["name"])
+    except (TimeoutError, KeyError, TypeError, ValueError):
+        return ""
 
 
 @router.websocket("/ws/telephony/{call_id}")

@@ -3,41 +3,91 @@
 import asyncio
 import logging
 from typing import Literal
+from unicodedata import category
 from uuid import NAMESPACE_URL, uuid5
 
 from pydantic import BaseModel
 
 from purti_shared.config import Settings
-from purti_shared.db import ResilientStore, Row
+from purti_shared.db import ResilientStore
 from purti_shared.documents import LANGUAGE_NAMES
 from purti_shared.llm import chat, chat_json
 from purti_shared.models import Language
 
-from .state import Call
+from .state import Call, was_said
 
 logger = logging.getLogger(__name__)
 
 GREETING_SECONDS = 2.5
 
 
-async def visitor_elder(store: ResilientStore, settings: Settings, session_id: str) -> str:
-    """Give each browser its own copy of the demo elder, so visitors never share memories."""
-    demo = {"elder_id": settings.demo_elder_id}
-    elder_id = _copy_id(session_id, settings.demo_elder_id)
+_WORDS_IN_A_NAME = 5
+_NOT_IN_A_NAME = {"name", "is", "called", "elder", "ಹೆಸರು", "नाम"}
+
+
+def as_name(text: str) -> str:
+    """The name itself, or nothing if there is more, or something else, in the text.
+
+    It becomes part of the prompt, how Purti addresses them, and what places are told.
+    """
+    name = " ".join(text.split())
+    words = name.lower().split()
+    if len(name) > 60 or len(words) > _WORDS_IN_A_NAME or not _NOT_IN_A_NAME.isdisjoint(words):
+        return ""
+    if not all(char in " .'’-\u200c\u200d" or category(char)[0] in "LM" for char in name):
+        return ""
+    return name if any(char.isalpha() for char in name) else ""
+
+
+def visitor_id(settings: Settings, session_id: str) -> str:
+    """The elder who belongs to a browser."""
+    return str(uuid5(NAMESPACE_URL, f"purti:{session_id}:{settings.demo_elder_id}"))
+
+
+async def visitor_elder(
+    store: ResilientStore, settings: Settings, session_id: str, name: str = ""
+) -> str:
+    """Give each browser its own elder, so visitors never share memories. New ones start empty."""
+    elder_id, name = visitor_id(settings, session_id), as_name(name)
     if (await store.fetch("elders", {"id": elder_id}, limit=1)).rows:
-        return elder_id
-    profile, notes, family = await asyncio.gather(
-        store.fetch("elders", {"id": settings.demo_elder_id}, limit=1),
-        store.fetch("memory_notes", demo),
-        store.fetch("family_contacts", demo),
-    )
-    template = profile.rows[0] if profile.rows else {"full_name": "", "preferred_language": "kn-IN"}
-    await store.insert("elders", _without_dates(template) | {"id": elder_id, "phone_e164": None})
-    for table, rows in (("memory_notes", notes.rows), ("family_contacts", family.rows)):
-        for row in rows:
-            copied = {"id": _copy_id(session_id, row["id"]), "elder_id": elder_id}
-            await store.insert(table, _without_dates(row) | copied)
+        if name:
+            await store.update("elders", {"id": elder_id}, {"full_name": name})
+    else:
+        await store.insert("elders", {"id": elder_id, "full_name": name})
     return elder_id
+
+
+async def what_is_remembered(store: ResilientStore, elder_id: str) -> tuple[str, bool]:
+    """The elder's name, and whether anything at all is saved about them."""
+    elder = {"elder_id": elder_id}
+    profile, notes, calls = await asyncio.gather(
+        store.fetch("elders", {"id": elder_id}, limit=1),
+        store.fetch("memory_notes", elder, limit=1),
+        store.fetch("calls", elder, order_by="started_at", desc=True, limit=20),
+    )
+    name = profile.rows[0].get("full_name") or "" if profile.rows else ""
+    talked = any(row.get("transcript") or row.get("summary") for row in calls.rows)
+    return name, bool(name or notes.rows or talked)
+
+
+async def forget_elder(store: ResilientStore, elder_id: str) -> None:
+    """Delete everything saved about someone."""
+    elder = {"elder_id": elder_id}
+    calls = await store.fetch("calls", elder)
+    for row in calls.rows:
+        for table in ("call_events", "tool_calls", "emergency_flags"):
+            await store.delete(table, {"call_id": row["id"]})
+    await store.update("calls", elder, {"transcript": [], "summary": None, "tasks_completed": []})
+    for table in ("memory_notes", "documents", "family_contacts"):
+        await store.delete(table, elder)
+    await store.update(
+        "elders",
+        {"id": elder_id},
+        {"full_name": "", "city": None, "medications": [], "notes": None},
+    )
+
+
+_FROM_EARLIER_CALLS = ("Remembered: ", "Call on ")
 
 
 async def load_context(call: Call) -> str:
@@ -53,8 +103,9 @@ async def load_context(call: Call) -> str:
     )
     person = profile.rows[0] if profile.rows else {}
     lines = []
-    if person.get("full_name"):
-        lines.append(f"Name: {person['full_name']}")
+    if name := person.get("full_name"):
+        call.name = name
+        lines.append(f"Name: {name}")
     if person.get("city"):
         lines.append(f"Lives in: {person['city']}")
     if medicines := person.get("medications"):
@@ -72,8 +123,9 @@ async def load_context(call: Call) -> str:
 
 
 async def write_greeting(settings: Settings, known: str, language: Language) -> str | None:
-    """Greet someone Purti knows by name. None means use the standard greeting."""
-    if not known:
+    """Greet someone Purti has talked with before. None means use a standard greeting."""
+    # Asked to mention last time when there was none, the model made something up.
+    if not any(line.startswith(_FROM_EARLIER_CALLS) for line in known.splitlines()):
         return None
     prompt = (
         "You are Purti, a warm voice companion for Indian seniors, starting a phone call with "
@@ -109,6 +161,7 @@ class _Topic(BaseModel):
 
 
 class _Takeaways(BaseModel):
+    elders_own_name: str = ""
     topics: list[_Topic]
     new_notes: list[_Note]
 
@@ -118,6 +171,8 @@ class _Takeaways(BaseModel):
 _TAKEAWAYS_PROMPT = """This is the transcript of a phone call between Purti, a voice assistant, \
 and an elderly person. Write notes in English that will help Purti in the next call.
 
+- elders_own_name: the elder's own name, exactly as they said it and without other words. Empty \
+if they did not say it.
 - topics: each separate thing the elder brought up, with how it ended, in one short sentence \
 each. Never combine two things in one topic.
   - reveals_health: true if the sentence says anything about how the elder feels, or about a \
@@ -150,6 +205,13 @@ async def save_takeaways(call: Call, settings: Settings, known: str) -> None:
     except Exception as error:
         logger.warning("Could not summarise a call: %s", type(error).__name__)
         return
+    if call.forget:  # They asked while the summary was being written.
+        return
+    # Purti is asked to save the name during the call. This catches the times when it did not.
+    name = as_name(takeaways.elders_own_name)
+    said = [line["text"] for line in call.transcript if line["role"] == "elder"]
+    if name and not call.name and was_said(name, said):
+        await call.store.update("elders", {"id": call.elder_id}, {"full_name": name})
     topics = [
         topic
         for topic in takeaways.topics
@@ -166,18 +228,9 @@ async def save_takeaways(call: Call, settings: Settings, known: str) -> None:
     serious = [note for note in takeaways.new_notes if not note.joke_or_impossible]
     for note in serious[:5]:
         # Health details are only ever saved by the `remember` tool, after the elder agrees.
-        if note.kind != "health":
+        if note.kind != "health" and not call.forget:
             row = note.model_dump(exclude={"joke_or_impossible"}) | {
                 "elder_id": call.elder_id,
                 "source_call_id": call.id,
             }
             await call.store.insert("memory_notes", row)
-
-
-def _copy_id(session_id: str, original_id: str) -> str:
-    return str(uuid5(NAMESPACE_URL, f"purti:{session_id}:{original_id}"))
-
-
-def _without_dates(row: Row) -> Row:
-    # Dropped dates are set again by the database, so notes keep their usual order.
-    return {key: value for key, value in row.items() if not key.endswith("_at")}

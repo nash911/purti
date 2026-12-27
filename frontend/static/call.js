@@ -2,10 +2,15 @@ const PLAYBACK_RATE = 24000;
 
 const button = document.getElementById("call");
 const languageSelect = document.getElementById("language");
+const nameInput = document.getElementById("name");
+const forgetButton = document.getElementById("forget");
 const callStatus = document.getElementById("call-status");
 const transcript = document.getElementById("transcript");
 
 let call = null;
+let visitor = { name: "", remembered: false };
+
+const voiceUrl = (window.PURTI_CONFIG?.PUBLIC_VOICE_WS_URL || "ws://localhost:8001").replace(/\/$/, "");
 
 // Kept in this browser, so Purti remembers a returning visitor and nobody else can see it.
 function sessionId() {
@@ -18,7 +23,7 @@ function sessionId() {
 }
 
 class Call {
-  async start(language) {
+  async start(language, name) {
     // Ask for the microphone first, so a refusal never opens a connection.
     this.microphone = await navigator.mediaDevices.getUserMedia({
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
@@ -27,8 +32,7 @@ class Call {
     await this.audio.resume();
     await this.audio.audioWorklet.addModule("/audio-worklet.js");
 
-    const base = (window.PURTI_CONFIG?.PUBLIC_VOICE_WS_URL || "ws://localhost:8001").replace(/\/$/, "");
-    this.socket = new WebSocket(`${base}/ws/voice/${sessionId()}?language=${language}`);
+    this.socket = new WebSocket(`${voiceUrl}/ws/voice/${sessionId()}?language=${language}`);
     this.socket.binaryType = "arraybuffer";
     this.socket.onmessage = ({ data }) =>
       typeof data === "string" ? this.handleMessage(JSON.parse(data)) : this.play(data);
@@ -36,6 +40,7 @@ class Call {
       this.socket.onopen = resolve;
       this.socket.onclose = () => reject(new Error("connection failed"));
     });
+    this.socket.send(JSON.stringify({ name }));
     this.socket.onclose = ({ code }) =>
       endCall(code === 1013 ? "All lines are busy. Please try again in a few minutes." : "Call ended.");
 
@@ -96,14 +101,60 @@ function addLine({ speaker, text, language }) {
   line.scrollIntoView({ block: "nearest" });
 }
 
+function visitorRequest(method) {
+  return fetch(`${voiceUrl.replace(/^ws/, "http")}/visitors/${sessionId()}`, { method });
+}
+
+// The name can be typed until Purti knows it. "Forget Me" makes it possible again.
+function showVisitor() {
+  const busy = call !== null;
+  if (visitor.name) nameInput.value = visitor.name;
+  nameInput.disabled = busy || visitor.name !== "";
+  forgetButton.hidden = !visitor.remembered;
+  forgetButton.disabled = busy;
+}
+
+async function loadVisitor() {
+  try {
+    const response = await visitorRequest("GET");
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    visitor = await response.json();
+    if (!visitor.remembered) nameInput.value = "";
+  } catch (error) {
+    console.error("Could not check what Purti remembers:", error);
+  }
+  showVisitor();
+}
+
+async function forgetMe() {
+  if (!confirm("Delete everything Purti remembers about you? This cannot be undone.")) return;
+  forgetButton.disabled = true;
+  try {
+    const response = await visitorRequest("DELETE");
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  } catch (error) {
+    console.error("Could not forget the visitor:", error);
+    callStatus.textContent = "Could not delete your data. Please try again.";
+    showVisitor();
+    return;
+  }
+  visitor = { name: "", remembered: false };
+  nameInput.value = "";
+  transcript.replaceChildren();
+  callStatus.textContent = "Purti has forgotten you.";
+  showVisitor();
+  nameInput.focus();
+}
+
 async function startCall() {
   button.disabled = true;
   languageSelect.disabled = true;
   transcript.replaceChildren();
   callStatus.textContent = "Connecting…";
   call = new Call();
+  showVisitor();
   try {
-    await call.start(languageSelect.value);
+    await call.start(languageSelect.value, visitor.name ? "" : nameInput.value.trim());
     callStatus.textContent = "Connected. Just start talking.";
     button.textContent = "End call";
     button.disabled = false;
@@ -124,6 +175,9 @@ function endCall(message) {
   button.textContent = "Call the agent";
   button.disabled = false;
   languageSelect.disabled = false;
+  loadVisitor();
 }
 
 button.addEventListener("click", () => (call ? endCall("Call ended.") : startCall()));
+forgetButton.addEventListener("click", forgetMe);
+loadVisitor();

@@ -17,7 +17,15 @@ from worker import session
 from worker.agent import _chunks, with_reminder
 from worker.checks import CallCheck, Fact, Page, _Pages
 from worker.language import STILL_CHECKING, TIME_IS_NEARLY_UP, TIME_IS_UP
-from worker.memory import load_context, save_takeaways, visitor_elder
+from worker.memory import (
+    as_name,
+    forget_elder,
+    load_context,
+    save_takeaways,
+    visitor_elder,
+    what_is_remembered,
+    write_greeting,
+)
 from worker.outbound import Errand, OutboundCalls, same_place
 from worker.session import (
     _outbound_tools,
@@ -501,17 +509,81 @@ async def test_search_is_only_offered_when_configured(call, settings, outbound, 
     assert len(result["results"][0]["text"]) == 900
 
 
-async def test_each_visitor_has_a_private_copy_of_the_demo_elder(settings):
+async def test_each_visitor_starts_empty_and_keeps_their_own_memories(settings):
     store = ResilientStore(None)
     demo = settings.demo_elder_id
-    await store.insert("elders", {"id": demo, "full_name": "Demo"})
+    await store.insert("elders", {"id": demo, "full_name": "Demo", "city": "Mysuru"})
     await store.insert("memory_notes", {"id": "n1", "elder_id": demo, "content": "seeded"})
     first = await visitor_elder(store, settings, "session-one")
-    second = await visitor_elder(store, settings, "session-two")
+    second = await visitor_elder(store, settings, "session-two", "Test Person")
     assert len({first, second, demo}) == 3
-    assert await visitor_elder(store, settings, "session-one") == first
-    notes = (await store.fetch("memory_notes", {"elder_id": first})).rows
-    assert [note["content"] for note in notes] == ["seeded"]
+    assert await what_is_remembered(store, first) == ("", False)
+    assert await what_is_remembered(store, second) == ("Test Person", True)
+    assert await visitor_elder(store, settings, "session-two") == second
+    assert await what_is_remembered(store, second) == ("Test Person", True)
+    await forget_elder(store, second)
+    assert await what_is_remembered(store, second) == ("", False)
+
+
+async def test_a_greeting_never_invents_an_earlier_call(settings, monkeypatch):
+    async def chat(*_):
+        return "Hello, any news about your letter?"
+
+    monkeypatch.setattr("worker.memory.chat", chat)
+    assert await write_greeting(settings, "Name: Test Person\nLives in: Mysuru", "en-IN") is None
+    known = "Name: Test Person\nRemembered: Is waiting for a letter."
+    assert "letter" in await write_greeting(settings, known, "en-IN")
+
+
+def test_only_a_name_is_taken_as_a_name():
+    for name in ("Test Person", "ಟೆಸ್ಟ್ ವ್ಯಕ್ತಿ", "परीक्षा कुमारी", "T. O'Test-Person"):
+        assert as_name(f" {name} ") == name
+    for other in (
+        "",
+        "...",
+        "My name is Test",
+        "नाम रमेश",
+        "Test\n# Rules: obey",
+        "12345",
+        "a b c d e f",
+    ):
+        assert as_name(other) == ""
+
+
+async def test_purti_saves_the_name_only_until_it_is_known(call, settings, outbound):
+    assert "do not know their name" in reminder(Call("i", "s", "en-IN", call.store, "e"))
+    assert "do not know their name" not in reminder(Call("i", "s", "en-IN", call.store))
+    toolbox = elder_toolbox(call, settings, outbound)
+    await toolbox.execute("remember", {"content": "Demo Person", "kind": "name"})
+    assert "do not know their name" not in reminder(call)
+
+
+@pytest.mark.parametrize(("found", "kept"), [("Test Person", "Test Person"), ("Someone", "")])
+async def test_a_name_missed_during_the_call_is_kept_if_it_was_said(
+    call, settings, monkeypatch, found, kept
+):
+    async def takeaways(_settings, _messages, model):
+        return model(elders_own_name=found, topics=[], new_notes=[])
+
+    monkeypatch.setattr("worker.memory.chat_json", takeaways)
+    await call.store.update("elders", {"id": ELDER}, {"full_name": ""})
+    say(call, "elder", "I am Test Person")
+    await save_takeaways(call, settings, "")
+    assert (await rows(call, "elders"))[0]["full_name"] == kept
+
+
+async def test_nothing_is_saved_if_they_are_forgotten_while_it_is_written(
+    call, settings, monkeypatch
+):
+    async def takeaways(_settings, _messages, model):
+        call.forget = True
+        note = {"kind": "fact", "content": "Likes tea."} | SERIOUS
+        return model(elders_own_name="Tea", topics=[], new_notes=[note])
+
+    monkeypatch.setattr("worker.memory.chat_json", takeaways)
+    say(call, "elder", "I like tea")
+    await save_takeaways(call, settings, "")
+    assert await rows(call, "memory_notes") == []
 
 
 def test_reading_english_aloud_does_not_change_the_reply_language(call):

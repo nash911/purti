@@ -31,6 +31,16 @@ GREETINGS: dict[Language, str] = {
     "hi-IN": "नमस्ते! मैं पूर्ति हूँ। मैं आपकी क्या मदद कर सकती हूँ?",
     "en-IN": "Namaste! I am Purti. How can I help you today?",
 }
+GREETINGS_BY_NAME: dict[Language, str] = {
+    "kn-IN": "ನಮಸ್ಕಾರ {name} ಅವರೇ! ನಾನು ಪೂರ್ತಿ. ನಿಮಗೆ ಏನು ಸಹಾಯ ಬೇಕು?",
+    "hi-IN": "नमस्ते {name} जी! मैं पूर्ति हूँ। मैं आपकी क्या मदद कर सकती हूँ?",
+    "en-IN": "Namaste {name}! I am Purti. How can I help you today?",
+}
+ASK_THEIR_NAME: dict[Language, str] = {
+    "kn-IN": "ನಮಸ್ಕಾರ! ನಾನು ಪೂರ್ತಿ. ನಿಮ್ಮ ಹೆಸರು ಏನು?",
+    "hi-IN": "नमस्ते! मैं पूर्ति हूँ। आपका नाम क्या है?",
+    "en-IN": "Namaste! I am Purti. May I know your name?",
+}
 ONE_MOMENT: dict[Language, str] = {
     "kn-IN": "ಒಂದು ನಿಮಿಷ, ನಾನು ನೋಡುತ್ತೇನೆ.",
     "hi-IN": "एक मिनट, मैं देखती हूँ।",

@@ -218,6 +218,30 @@ def test_calls_beyond_the_limit_are_turned_away():
     assert app.state.active_calls == 20
 
 
+def test_the_page_can_show_and_delete_what_is_remembered(monkeypatch):
+    names = []
+
+    async def talk(call, transport, *_):
+        profile = await call.store.fetch("elders", {"id": call.elder_id})
+        names.append(profile.rows[0]["full_name"])
+
+    monkeypatch.setattr("worker.calls.run_elder_call", talk)
+    client = TestClient(create_app(Settings(), ResilientStore(None)))
+    page = "/visitors/session-1"
+    assert client.get(page).json() == {"name": "", "remembered": False}
+    for message in ({"name": "Test Person"}, {"name": ""}):
+        with client.websocket_connect("/ws/voice/session-1", headers=ORIGIN) as socket:
+            socket.send_json(message)
+            while len(names) == 0 or (message["name"] == "" and len(names) == 1):
+                pass
+    assert names == ["Test Person", "Test Person"]
+    assert client.get(page).json() == {"name": "Test Person", "remembered": True}
+    assert client.get("/visitors/session-2").json()["remembered"] is False
+    assert client.delete(page).status_code == 204
+    assert client.get(page).json() == {"name": "", "remembered": False}
+    assert client.get("/visitors/bad!").status_code == 404
+
+
 def test_missing_key_is_explained():
     with pytest.raises(RuntimeError, match="SARVAM_API_KEY"):
         build_stt(Settings(), PHONE_AUDIO, "kn-IN")

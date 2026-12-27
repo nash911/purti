@@ -32,7 +32,9 @@ from .agent import LiteLLMService
 from .checks import check_call, spoken_language, unkept_promise
 from .language import (
     ARE_YOU_THERE,
+    ASK_THEIR_NAME,
     GREETINGS,
+    GREETINGS_BY_NAME,
     ONE_MOMENT,
     PLEASE_HOLD,
     TIME_IS_NEARLY_UP,
@@ -104,14 +106,22 @@ async def run_elder_call(
     """Hold the conversation until the caller leaves. The `calls` row must already exist."""
     known = await load_context(call)
     toolbox = elder_toolbox(call, settings, outbound)
-    greeting = asyncio.create_task(write_greeting(settings, known, call.language))
+    # Callers with a hidden number are not remembered, so they are not asked for a name.
+    ask_name = call.elder_id is not None and not call.name
+    if call.name:
+        standard = GREETINGS_BY_NAME[call.language].format(name=call.name)
+    else:
+        standard = (ASK_THEIR_NAME if ask_name else GREETINGS)[call.language]
+    greeting = asyncio.create_task(
+        write_greeting(settings, "" if ask_name else known, call.language)
+    )
 
     clock: asyncio.Task | None = None
 
     async def greet(parts: CallPipeline) -> None:
         nonlocal clock
         clock = asyncio.create_task(_end_on_time(call, parts, settings.max_call_seconds, outbound))
-        text = await greeting or GREETINGS[call.language]
+        text = await greeting or standard
         await parts.worker.queue_frame(TTSSpeakFrame(text))
 
     try:
@@ -252,8 +262,16 @@ def reminder(call: Call, outbound: OutboundCalls | None = None) -> str:
         if call.ending
         else ""
     )
+    name = (
+        "You do not know their name yet. If their latest words give it, use remember now, as kind "
+        "name and with only the name in English letters, and then ask how you can help. "
+        "Otherwise just help them, without asking for their name again. "
+        if call.elder_id and not call.name and not call.forget
+        else ""
+    )
     return (
         f"It is now {datetime.now(_INDIA):%I:%M %p} in India. {tasks}{phone_call} {now}{ending}"
+        f"{name}"
         f"{reply} If they doubt a fact, check it again with a tool instead of repeating it. If "
         "they may be in danger, unwell, or being cheated, use flag_emergency before you answer, "
         "once. Use a tool for facts. Keep it to three short sentences at most."

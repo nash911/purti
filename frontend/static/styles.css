@@ -47,9 +47,16 @@ h1 {
   font-size: 1rem;
 }
 
-.call select {
-  font: inherit;
+.call select,
+.call input {
+  box-sizing: border-box;
+  margin-bottom: 0.75rem;
   padding: 0.5rem;
+  font: inherit;
+}
+
+.call input {
+  width: 100%;
 }
 
 .call button {
@@ -64,6 +71,18 @@ h1 {
   font: inherit;
   font-weight: 600;
   cursor: pointer;
+}
+
+.call button.quiet {
+  margin-top: 0;
+  padding: 0.5rem;
+  border: 1px solid var(--accent);
+  background: none;
+  color: var(--accent);
+}
+
+.call button[hidden] {
+  display: none;
 }
 
 .call button:disabled {

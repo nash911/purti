@@ -25,6 +25,7 @@ class Call:
     language: Language  # What the other person is speaking now.
     store: ResilientStore
     elder_id: str | None = None
+    name: str = ""  # What to call the elder, once it is known.
     # The last language other than English they spoke. Letters are often read out in English.
     indian_language: Language | None = None
     transcript: list[dict[str, str]] = field(default_factory=list)

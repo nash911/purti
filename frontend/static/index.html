@@ -20,8 +20,11 @@
         <option value="hi-IN">हिन्दी</option>
         <option value="en-IN">English</option>
       </select>
+      <label for="name">Name (Optional)</label>
+      <input id="name" type="text" maxlength="60" autocomplete="name" disabled>
       <button id="call" type="button">Call the agent</button>
       <p id="call-status" role="status"></p>
+      <button id="forget" type="button" class="quiet" hidden>Forget Me</button>
     </div>
     <ol id="transcript" aria-label="Conversation"></ol>
     <p class="status" id="status" role="status">Checking service…</p>

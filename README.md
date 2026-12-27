@@ -42,7 +42,7 @@ Browser and phone calls run through the same pipeline: caller → Saaras → Sar
 
 - **It cannot choose whom to dial.** Its phone tool takes no number, and the api only calls `WOZ_THIRD_PARTY_NUMBER`: a person who plays the clinic, shop or helpline in the demo. This works from 12 noon to midnight, Indian time.
 - **It asks before remembering health details.** Saving them is refused unless Purti has asked a question and the caller has answered.
-- **Memories stay private.** Each browser gets its own copy of the demo persona, and callers with a hidden number are never remembered. "Forget me" deletes everything saved, including past transcripts.
+- **Memories stay private.** Each browser has its own memory, which starts empty. Purti uses the name typed on the page, or asks for it, and callers with a hidden number are never remembered. Saying "forget me", or pressing the "Forget Me" button, deletes everything saved, including past transcripts.
 
 **Purti works on two calls at once.** While it is on the phone with a clinic or shop, it can put them on hold, ask the caller something, and carry on with the same call. They hold for as long as the caller is taking part. If an answer comes too late, Purti phones the place back.
 

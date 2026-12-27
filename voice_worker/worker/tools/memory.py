@@ -1,8 +1,8 @@
 """Lets the agent remember, look back and forget."""
 
 import asyncio
-import re
 
+from ..memory import as_name, forget_elder
 from ..state import Call
 from .registry import Result, Tool
 
@@ -16,9 +16,6 @@ NOTE_KINDS = [
     "health",
     "other",
 ]
-
-_WORDS_IN_A_NAME = 5
-_NOT_ONLY_A_NAME = re.compile(r"\b(?:name|is|called|elder)\b", re.I)
 
 
 def memory_tools(call: Call) -> list[Tool]:
@@ -34,10 +31,10 @@ def memory_tools(call: Call) -> list[Tool]:
                 "if you may remember this, and say they can ask you to forget it any time."
             }
         if kind == "name":
-            # This becomes how Purti addresses them, and what places are told.
-            if len(content.split()) > _WORDS_IN_A_NAME or _NOT_ONLY_A_NAME.search(content):
+            if not (name := as_name(content)):
                 return {"error": "Not saved. Give only the name itself, without other words."}
-            await store.update("elders", {"id": call.elder_id}, {"full_name": content[:80]})
+            await store.update("elders", {"id": call.elder_id}, {"full_name": name})
+            call.name = name
             return {"saved": True, "advice": "Use this name from now on, and go on helping."}
         note = {**elder, "kind": kind, "content": content, "source_call_id": call.id}
         await store.insert("memory_notes", note)
@@ -69,24 +66,12 @@ def memory_tools(call: Call) -> list[Tool]:
 
     async def forget_everything() -> Result:
         call.forget = True
+        call.name = ""
         call.transcript.clear()
         call.journal.clear()
         call.tasks = ""
         await call.finish_saving()
-        calls = await store.fetch("calls", elder)
-        for row in calls.rows:
-            for table in ("call_events", "tool_calls", "emergency_flags"):
-                await store.delete(table, {"call_id": row["id"]})
-        await store.update(
-            "calls", elder, {"transcript": [], "summary": None, "tasks_completed": []}
-        )
-        for table in ("memory_notes", "documents", "family_contacts"):
-            await store.delete(table, elder)
-        await store.update(
-            "elders",
-            {"id": call.elder_id},
-            {"full_name": "", "city": None, "medications": [], "notes": None},
-        )
+        await forget_elder(store, call.elder_id)
         return {"forgotten": True, "advice": "Confirm it warmly, and stop using what you knew."}
 
     return [

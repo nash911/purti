@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from loguru import logger as pipecat_logger
 
 from purti_shared.config import Settings, get_settings
@@ -36,7 +37,11 @@ def create_app(settings: Settings | None = None, store: ResilientStore | None = 
     app.state.settings = settings
     app.state.store = store
     app.state.active_calls = 0
+    app.state.browser_calls = {}
     app.state.outbound = OutboundCalls(settings)
+    app.add_middleware(
+        CORSMiddleware, allow_origins=settings.web_origins, allow_methods=["GET", "DELETE"]
+    )
     app.include_router(router)
 
     @app.get("/health")
