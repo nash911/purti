@@ -27,8 +27,11 @@ from purti_shared.config import Settings
 from purti_shared.db import ResilientStore
 from worker import checks
 from worker.browser_audio import BrowserSerializer
-from worker.language import LanguageFollower, VoiceFollower
+from worker.language import OPENING, LanguageFollower, VoiceFollower
+from worker.link_codes import PhoneSerializer
 from worker.main import create_app
+from worker.memory import visitor_elder
+from worker.opening import Openings
 from worker.pipeline import (
     BROWSER_AUDIO,
     PHONE_AUDIO,
@@ -372,3 +375,71 @@ async def test_recordings_are_saved_in_parts_and_never_after_forgetting(monkeypa
         await call.finish_saving()
     assert list(storage.saved) == ["e/c-01.wav", "e/c-02.wav"]
     assert storage.deleted == ["e"]
+
+
+def spoken_wav(seconds=1.0, rate=22050):
+    """Speech with silence around it."""
+    quiet, loud = np.zeros(rate, np.int16), np.full(int(rate * seconds), 5000, np.int16)
+    file = io.BytesIO()
+    with wave.open(file, "wb") as wav:
+        wav.setparams((1, 2, rate, 0, "NONE", ""))
+        wav.writeframes(np.concatenate([quiet, loud, quiet]).tobytes())
+    return file.getvalue()
+
+
+@pytest.fixture
+def ready_voice(monkeypatch):
+    async def synthesize(*_):
+        return spoken_wav()
+
+    monkeypatch.setattr("worker.opening.synthesize", synthesize)
+
+
+def test_purti_speaks_before_anything_else_is_ready(ready_voice, monkeypatch):
+    async def slow(*_, **__):
+        await asyncio.sleep(1)
+
+    monkeypatch.setattr("worker.calls.visitor_elder", slow)
+    app = create_app(Settings(), ResilientStore(None))
+    with TestClient(app) as client:
+        while len(app.state.openings._audio) < 12:
+            pass
+        with client.websocket_connect("/ws/voice/session-1", headers=ORIGIN) as page:
+            page.send_json({"name": ""})
+            assert np.abs(np.frombuffer(page.receive_bytes(), np.int16)).max() > 1000
+
+
+async def test_first_words_reach_a_phone_and_fall_back_when_missing(ready_voice):
+    sent = []
+
+    async def send_text(text):
+        sent.append(text)
+
+    line = type("Line", (), {"send_text": staticmethod(send_text)})()
+    serializer = PhoneSerializer(
+        stream_sid="s", params=PhoneSerializer.InputParams(auto_hang_up=False)
+    )
+    call = Call("p", "s", "hi-IN", ResilientStore(None))
+    openings = Openings(Settings())
+    assert await openings.say(call, line, serializer, PHONE_AUDIO, OPENING) == b""
+    assert call.opening == "" and not sent  # So it is said with the first reply instead.
+    await openings.prepare()
+    sound = await openings.say(call, line, serializer, PHONE_AUDIO, OPENING)
+    assert call.opening == OPENING["hi-IN"]
+    assert 1.0 < len(sound) / 2 / 8000 < 1.2  # Without the silence around it.
+    assert '"media"' in sent[0]
+
+
+@pytest.mark.parametrize(("chance", "kept"), [(0.9, "Lakshmi"), (0.02, "")])
+async def test_only_names_are_kept_as_names(monkeypatch, chance, kept):
+    async def decide(*_):
+        return {"a_name": chance, "rude": 0.0, "no_name": 1 - chance}
+
+    monkeypatch.setattr("worker.checks.decide", decide)
+    store = ResilientStore(None)
+    elder = await visitor_elder(store, Settings(), "session-1", "Lakshmi")
+    assert (await store.fetch("elders", {"id": elder})).rows[0]["full_name"] == kept
+
+
+async def test_a_name_is_kept_when_it_cannot_be_checked():
+    assert await checks.can_be_a_name(Settings(), "Lakshmi")

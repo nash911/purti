@@ -1,5 +1,6 @@
 """Purti voice worker: runs the voice agent for browser and phone calls."""
 
+import asyncio
 import logging
 import sys
 from collections.abc import AsyncIterator
@@ -16,6 +17,7 @@ from purti_shared.limits import HourlyLimits
 from .calls import router
 from .link_codes import LinkCodes
 from .notices import router as notices
+from .opening import Openings
 from .outbound import OutboundCalls
 from .panel import Panels
 from .recordings import create_recordings
@@ -31,11 +33,14 @@ def create_app(settings: Settings | None = None, store: ResilientStore | None = 
     pipecat_logger.remove()
     pipecat_logger.add(sys.stderr, level="INFO")
     store = store or create_store(settings)
+    openings = Openings(settings)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await store.start()
+        preparing = asyncio.create_task(openings.prepare())
         yield
+        preparing.cancel()
         await store.stop()
 
     app = FastAPI(title="Purti voice worker", lifespan=lifespan, docs_url=None, redoc_url=None)
@@ -48,6 +53,7 @@ def create_app(settings: Settings | None = None, store: ResilientStore | None = 
     app.state.code_limits = HourlyLimits()
     app.state.link_codes = LinkCodes()
     app.state.recordings = create_recordings(settings)
+    app.state.openings = openings
     app.state.outbound = OutboundCalls(settings)
     app.add_middleware(
         CORSMiddleware,

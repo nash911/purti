@@ -134,6 +134,20 @@ class OutboundCall:
         reachable = self.parent.notify is not None and not self.elder_is_silent
         return reachable and not self.unwanted and self.questions_asked < _MAX_QUESTIONS
 
+    def prepare_line(self) -> Call:
+        """The conversation with the place, once they have picked up."""
+        parent = self.parent
+        self.line = Call(
+            id=self.id,
+            session_id=parent.session_id,
+            language=self.errand.language,
+            store=parent.store,
+            elder_id=parent.elder_id,
+            other_line=parent,
+            panels=parent.panels,
+        )
+        return self.line
+
     def stop_waiting(self) -> None:
         if self.waiting_for_elder:
             self.waiting_for_elder.cancel()

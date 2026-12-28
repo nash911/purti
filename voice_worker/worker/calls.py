@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -24,9 +25,10 @@ from purti_shared.models import Language
 from purti_shared.stream_tokens import is_valid_stream_token
 
 from .browser_audio import BrowserSerializer
-from .language import SUPPORTED
+from .language import OPENING, OPENING_TO_PLACES, SUPPORTED
 from .link_codes import Keypad, PhoneSerializer
 from .memory import count_forgotten, forget_elder, visitor_elder, what_is_remembered
+from .opening import Openings
 from .outbound import OutboundCalls
 from .pipeline import BROWSER_AUDIO, PHONE_AUDIO
 from .recordings import Recorder, Recordings
@@ -139,26 +141,34 @@ async def browser_call(websocket: WebSocket, session_id: str, language: str = "k
             session_id=session_id,
             language=_supported(language),
             store=store,
-            elder_id=await visitor_elder(store, settings, session_id, name),
             panels=websocket.app.state.panels,
             move_away=partial(_close, websocket, _TALKING_ELSEWHERE),
         )
-        await store.insert(
-            "calls",
-            {
-                "id": call.id,
-                "session_id": session_id,
-                "elder_id": call.elder_id,
-                "channel": "browser",
-                "started_at": datetime.now(UTC).isoformat(),
-            },
+        started_at = datetime.now(UTC).isoformat()
+        serializer, state = BrowserSerializer(), websocket.app.state
+        opening = await state.openings.say(call, websocket, serializer, BROWSER_AUDIO, OPENING)
+        opened = time.monotonic()
+        call.elder_id = await visitor_elder(store, settings, session_id, name)
+        # Writes stay in order, so this one is saved before anything that refers to it.
+        call.save(
+            store.insert(
+                "calls",
+                {
+                    "id": call.id,
+                    "session_id": session_id,
+                    "elder_id": call.elder_id,
+                    "channel": "browser",
+                    "started_at": started_at,
+                },
+            )
         )
-        transport = _transport(websocket, BrowserSerializer(), settings)
-        state = websocket.app.state
+        transport = _transport(websocket, serializer, settings)
         recorder = None
         if recordings := state.recordings:
             call.delete_recordings = partial(recordings.delete_all, call.elder_id)
-            recorder = Recorder(call, recordings) if settings.record_calls else None
+            if settings.record_calls:
+                recorder = Recorder(call, recordings)
+                await recorder.begin(opening, BROWSER_AUDIO.output_rate, opened)
         state.elder_calls[call.id] = call
         await end_browser_calls(state, call)
         try:
@@ -199,9 +209,7 @@ async def phone_call(websocket: WebSocket, call_id: UUID) -> None:
     async with _call_slot(websocket) as available:
         if not available:
             return
-        await store.update(
-            "calls", {"id": str(call_id)}, {"external_interaction_id": stream["stream_id"]}
-        )
+        stream_id = {"external_interaction_id": stream["stream_id"]}
         serializer = PhoneSerializer(
             stream_sid=stream["stream_id"],
             call_sid=stream["call_id"],
@@ -214,8 +222,12 @@ async def phone_call(websocket: WebSocket, call_id: UUID) -> None:
         )
         transport = _transport(websocket, serializer, settings)
         outbound: OutboundCalls = websocket.app.state.outbound
+        openings: Openings = websocket.app.state.openings
         if parameters.get("kind") == "third_party":
             if errand := outbound.get(str(call_id)):
+                line = errand.prepare_line()
+                await openings.say(line, websocket, serializer, PHONE_AUDIO, OPENING_TO_PLACES)
+                line.save(store.update("calls", {"id": line.id}, stream_id))
                 await run_outbound_call(errand, outbound, transport, PHONE_AUDIO, settings)
             else:  # The elder hung up while it was ringing.
                 await _close(websocket, _REJECTED)
@@ -229,6 +241,8 @@ async def phone_call(websocket: WebSocket, call_id: UUID) -> None:
             panels=websocket.app.state.panels,
             by_phone=True,
         )
+        await openings.say(call, websocket, serializer, PHONE_AUDIO, OPENING)
+        call.save(store.update("calls", {"id": call.id}, stream_id))
         state = websocket.app.state
         if SESSION_ID.fullmatch(session_id := parameters.get("session_id", "")):
             # They asked on the page to be called, so this is the same person.

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 from uuid import uuid4
 
+import httpx
 from postgrest.exceptions import APIError
 
 from supabase import AsyncClient, AsyncClientOptions, acreate_client
@@ -23,6 +24,9 @@ logger = logging.getLogger(__name__)
 
 Row = dict[str, Any]
 Filters = Mapping[str, Any]
+
+_KEEP_WARM_SECONDS = 30
+_NOBODY = "00000000-0000-0000-0000-000000000000"
 
 # Tables whose primary key is not a client-generated uuid named "id".
 _KEY_COLUMNS = {"call_events": "event_uid"}
@@ -66,6 +70,13 @@ class SupabaseBackend:
                 postgrest_client_retry=False,
                 auto_refresh_token=False,
                 persist_session=False,
+                # A new connection can take a second, so keep it between calls.
+                httpx_client=httpx.AsyncClient(
+                    http2=True,
+                    timeout=self._timeout,
+                    follow_redirects=True,
+                    limits=httpx.Limits(keepalive_expiry=4 * _KEEP_WARM_SECONDS),
+                ),
             )
             self._client = await acreate_client(self._url, self._key, options)
         return self._client.table(name)
@@ -146,6 +157,7 @@ class ResilientStore:
         self._queue: deque[_Write] = deque()
         self._write_lock = asyncio.Lock()
         self._down_until = 0.0
+        self._last_used = -_KEEP_WARM_SECONDS
         self._flush_task: asyncio.Task | None = None
 
     @property
@@ -172,7 +184,7 @@ class ResilientStore:
         if self._backend is None:
             return False
         try:
-            await self._attempt(self._backend.select("elders", {}, None, False, 1))
+            await self._attempt(self._backend.select("elders", {"id": _NOBODY}, None, False, 1))
         except Exception as error:
             logger.warning("Database health check failed: %s", type(error).__name__)
             return False
@@ -268,12 +280,15 @@ class ResilientStore:
 
     async def _flush_forever(self) -> None:
         while True:
+            if time.monotonic() - self._last_used >= _KEEP_WARM_SECONDS:
+                await self.ping()
             await asyncio.sleep(max(self._cooldown, 0.05))
             await self.flush()
 
     # --- helpers ---
 
     async def _attempt(self, operation: Awaitable[Any]) -> Any:
+        self._last_used = time.monotonic()
         return await asyncio.wait_for(operation, self._timeout)
 
     def _available(self) -> bool:

@@ -80,6 +80,14 @@ class Recorder(FrameProcessor):
         self._started: float | None = None
         self._saved_bytes = self._parts = 0
 
+    async def begin(self, opening: bytes, sample_rate: int, at: float) -> None:
+        """What Purti said before the pipeline ran. The caller's sound waits in line meanwhile."""
+        if opening:
+            self._started = at
+            self._purti.extend(
+                await self._resample_purti.resample(opening, sample_rate, _SAMPLE_RATE)
+            )
+
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
         if isinstance(frame, InputAudioRawFrame):

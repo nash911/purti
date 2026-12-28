@@ -35,6 +35,8 @@ Browser and phone calls run through the same pipeline: caller → Saaras → Sar
 
 - **Pauses:** a small local model listens to how a sentence ends. Purti waits 1 second after one that sounds finished, and 2 after one that does not.
 - **Early replies:** Purti prepares its reply during the pause, and drops it if the caller carries on.
+- **First words:** Purti's greeting is synthesised when the worker starts and played as soon as a line opens, in either direction. The database and speech services connect behind it (`voice_worker/worker/opening.py`).
+- **Names:** Sarvam Prism, a small decision model, checks in about 0.3 seconds that a given name can be one. Trial words and swear words are dropped, and Purti asks instead.
 - **Numbers:** Bulbul v4 drops round tens after a hundred when it reads digits in Kannada (650 is spoken as "six hundred"), so `voice_worker/worker/numbers.py` writes those out as words for the voice.
 - **Language:** a quick check notices when the caller changes language, and tells Saaras which one to listen for. This is more accurate than automatic detection, which often took short Kannada and Hindi sentences for English.
 - **Thinking:** the model reasons at length only while nobody is waiting, such as after a phone call has ended.

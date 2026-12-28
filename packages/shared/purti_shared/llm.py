@@ -4,6 +4,7 @@ import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
+import httpx
 import litellm
 from pydantic import BaseModel, ValidationError
 
@@ -89,3 +90,24 @@ def _reasoning(settings: Settings, model: str) -> dict[str, Any]:
     # LiteLLM drops `reasoning_effort=None`, which would leave reasoning on. An explicit null
     # in the request body is what turns it off.
     return {"extra_body": {"reasoning_effort": None}}
+
+
+async def decide(settings: Settings, state: Any, question: dict[str, Any]) -> dict[str, float]:
+    """Ask Sarvam's small decision model to choose. Returns how likely each option is.
+
+    It writes no text, so it answers in about 0.3 seconds.
+    """
+    if settings.sarvam_api_key is None:
+        raise RuntimeError("SARVAM_API_KEY is not set")
+    # LiteLLM and the installed `sarvamai` do not offer this endpoint yet.
+    async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as client:
+        response = await client.post(
+            "https://api.sarvam.ai/v2/systemone",
+            headers={"api-subscription-key": settings.sarvam_api_key.get_secret_value()},
+            json={
+                "model": settings.sarvam_decision_model,
+                "state": state,
+                "questions": {"it": question},
+            },
+        )
+    return response.raise_for_status().json()["answers"]["it"]["probabilities"]

@@ -26,20 +26,31 @@ from purti_shared.sarvam_speech import speaker_for
 
 SUPPORTED: tuple[Language, ...] = get_args(Language)
 
-GREETINGS: dict[Language, str] = {
-    "kn-IN": "ನಮಸ್ಕಾರ! ನಾನು ಪೂರ್ತಿ. ನಿಮಗೆ ಏನು ಸಹಾಯ ಬೇಕು?",
-    "hi-IN": "नमस्ते! मैं पूर्ति हूँ। मैं आपकी क्या मदद कर सकती हूँ?",
-    "en-IN": "Namaste! I am Purti. How can I help you today?",
+# Purti's first words, played the moment a line opens. What follows depends on who is calling.
+OPENING: dict[Language, str] = {
+    "kn-IN": "ನಮಸ್ಕಾರ! ನಾನು ಪೂರ್ತಿ.",
+    "hi-IN": "नमस्ते! मैं पूर्ति हूँ।",
+    "en-IN": "Namaste! I am Purti.",
 }
-GREETINGS_BY_NAME: dict[Language, str] = {
-    "kn-IN": "ನಮಸ್ಕಾರ {name} ಅವರೇ! ನಾನು ಪೂರ್ತಿ. ನಿಮಗೆ ಏನು ಸಹಾಯ ಬೇಕು?",
-    "hi-IN": "नमस्ते {name} जी! मैं पूर्ति हूँ। मैं आपकी क्या मदद कर सकती हूँ?",
-    "en-IN": "Namaste {name}! I am Purti. How can I help you today?",
+OPENING_TO_PLACES: dict[Language, str] = {
+    "kn-IN": "ನಮಸ್ಕಾರ! ನಾನು ಪೂರ್ತಿ, ಒಬ್ಬ ಹಿರಿಯರ ಪರವಾಗಿ ಕರೆ ಮಾಡುತ್ತಿರುವ AI ಸಹಾಯಕಿ.",
+    "hi-IN": "नमस्ते! मैं पूर्ति हूँ, एक बुज़ुर्ग की ओर से फ़ोन कर रही AI सहायक।",
+    "en-IN": "Hello! I am Purti, an AI assistant calling for an elderly person.",
+}
+HOW_CAN_I_HELP: dict[Language, str] = {
+    "kn-IN": "ನಿಮಗೆ ಏನು ಸಹಾಯ ಬೇಕು?",
+    "hi-IN": "मैं आपकी क्या मदद कर सकती हूँ?",
+    "en-IN": "How can I help you today?",
+}
+HOW_CAN_I_HELP_BY_NAME: dict[Language, str] = {
+    "kn-IN": "{name} ಅವರೇ, ನಿಮಗೆ ಏನು ಸಹಾಯ ಬೇಕು?",
+    "hi-IN": "{name} जी, मैं आपकी क्या मदद कर सकती हूँ?",
+    "en-IN": "{name}, how can I help you today?",
 }
 ASK_THEIR_NAME: dict[Language, str] = {
-    "kn-IN": "ನಮಸ್ಕಾರ! ನಾನು ಪೂರ್ತಿ. ನಿಮ್ಮ ಹೆಸರು ಏನು?",
-    "hi-IN": "नमस्ते! मैं पूर्ति हूँ। आपका नाम क्या है?",
-    "en-IN": "Namaste! I am Purti. May I know your name?",
+    "kn-IN": "ನಿಮ್ಮ ಹೆಸರು ಏನು?",
+    "hi-IN": "आपका नाम क्या है?",
+    "en-IN": "May I know your name?",
 }
 ONE_MOMENT: dict[Language, str] = {
     "kn-IN": "ಒಂದು ನಿಮಿಷ, ನಾನು ನೋಡುತ್ತೇನೆ.",

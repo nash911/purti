@@ -17,7 +17,7 @@ from pydantic import BaseModel
 
 from purti_shared.config import Settings
 from purti_shared.documents import LANGUAGE_NAMES
-from purti_shared.llm import chat, chat_json
+from purti_shared.llm import chat, chat_json, decide
 from purti_shared.models import Language
 
 from .language import may_ask_for_a_language
@@ -271,6 +271,37 @@ async def _ask[T: BaseModel](
         return None
 
 
+_NAME_GIVEN = {
+    "type": "choice",
+    "instructions": "Someone in India gave this as their name to a voice assistant, which will say "
+    "it back to them. What is it?",
+    "criteria": {
+        "a_name": "People anywhere are really called this, or it is a short form, nickname, title "
+        "with a name, or how they are addressed at home, such as Ajji or Appu. Any spelling or "
+        "script, also rare, foreign, unusual or misspelt names. If a name also means something "
+        "else, it is still a name.",
+        "rude": "A swear word, insult, slur, or sexual or hateful word in any language or script, "
+        "also in English letters, disguised, or next to a real name.",
+        "no_name": "Anything else that nobody is called: a placeholder or trial word, random "
+        "letters, a greeting, a thing, a job, a company, or a sentence.",
+    },
+}
+_COULD_BE_A_NAME = 0.25  # Turning a real name away is worse than keeping an odd one.
+
+
+async def can_be_a_name(settings: Settings, name: str) -> bool:
+    """Whether Purti can call somebody this. True as well if it cannot be checked."""
+    if not name:
+        return True
+    try:
+        async with asyncio.timeout(_SECONDS):
+            chances = await decide(settings, {"given_as_their_name": name}, _NAME_GIVEN)
+    except Exception as error:
+        logger.warning("Could not check a name: %s", type(error).__name__)
+        return True
+    return chances["a_name"] >= _COULD_BE_A_NAME
+
+
 _NAME_HEARD = """An elderly person in India told a voice assistant their name on the phone, and \
 speech recognition wrote it down. It often gets names wrong, and then writes something nobody is \
 called.
@@ -292,7 +323,11 @@ async def doubt_about_name(settings: Settings, name: str) -> Literal["", "garble
 
     The model calls most garbled names real, but then spells the real one differently.
     """
-    found = await _ask(settings, _NAME_HEARD, name, _NameHeard)
+    fits, found = await asyncio.gather(
+        can_be_a_name(settings, name), _ask(settings, _NAME_HEARD, name, _NameHeard)
+    )
+    if not fits:
+        return "no name"
     if found is None:
         return ""
     if found.is_it_a_name == "not_a_name":

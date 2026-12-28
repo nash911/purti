@@ -16,7 +16,7 @@ from purti_shared.documents import LANGUAGE_NAMES
 from purti_shared.llm import chat, chat_json
 from purti_shared.models import Language
 
-from .checks import doubt_about_name
+from .checks import can_be_a_name, doubt_about_name
 from .state import Call, was_said
 
 logger = logging.getLogger(__name__)
@@ -73,7 +73,12 @@ async def visitor_elder(
 ) -> str:
     """Give each browser its own elder, so visitors never share memories. New ones start empty."""
     elder_id, name = visitor_id(settings, session_id), as_name(name)
-    if (await store.fetch("elders", {"id": elder_id}, limit=1)).rows:
+    known, fits = await asyncio.gather(
+        store.fetch("elders", {"id": elder_id}, limit=1), can_be_a_name(settings, name)
+    )
+    if not fits:
+        name = ""  # Then Purti asks for it.
+    if known.rows:
         if name:
             await store.update("elders", {"id": elder_id}, {"full_name": name})
     else:
@@ -191,7 +196,8 @@ async def write_greeting(settings: Settings, known: str, language: Language) -> 
         return None
     prompt = (
         "You are Purti, a warm voice companion for Indian seniors, starting a phone call with "
-        f"the person described below. Greet them in {LANGUAGE_NAMES[language]}, in its own script, "
+        "the person described below. You have just greeted them and said who you are, so do not do "
+        f"that again. Say what comes next in {LANGUAGE_NAMES[language]}, in its own script, "
         "respectfully and by name if you know it. Write any English word in English letters, or it "
         "is pronounced wrongly. If they were waiting for something or asked "
         "about something last time, mention it in three or four words. End by asking how you can "

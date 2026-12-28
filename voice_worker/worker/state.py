@@ -44,6 +44,7 @@ class Call:
     delete_recordings: Callable[[], Awaitable[None]] | None = None
     name: str = ""  # What to call the elder, once it is known.
     name_in_doubt: str = ""  # Probably misheard, so they were asked to say it again.
+    opening: str = ""  # What they heard when the line opened, before the pipeline was ready.
     known: str = ""  # What Purti remembered about them when the call began.
     # All the words of the notices they shared, the latest first.
     papers: list[str] = field(default_factory=list)

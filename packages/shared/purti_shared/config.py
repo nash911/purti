@@ -31,6 +31,7 @@ class Settings(BaseSettings):
 
     sarvam_api_key: SecretStr | None = None
     sarvam_stt_model: str = "saaras:v4"
+    sarvam_decision_model: str = "sarvam-prism"
     sarvam_tts_model: str = "bulbul:v4-flash"
     sarvam_tts_speaker_kn: str = "simran_enhi_companion"
     sarvam_tts_speaker_hi: str = "simran_enhi_companion"

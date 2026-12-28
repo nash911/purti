@@ -40,9 +40,10 @@ from .checks import (
 from .language import (
     ARE_YOU_THERE,
     ASK_THEIR_NAME,
-    GREETINGS,
-    GREETINGS_BY_NAME,
+    HOW_CAN_I_HELP,
+    HOW_CAN_I_HELP_BY_NAME,
     ONE_MOMENT,
+    OPENING,
     PLEASE_HOLD,
     TIME_IS_NEARLY_UP,
     TIME_IS_UP,
@@ -128,9 +129,9 @@ async def run_elder_call(
     # Callers with a hidden number are not remembered, so they are not asked for a name.
     ask_name = call.elder_id is not None and not call.name
     if call.name:
-        standard = GREETINGS_BY_NAME[call.language].format(name=call.name)
+        standard = HOW_CAN_I_HELP_BY_NAME[call.language].format(name=call.name)
     else:
-        standard = (ASK_THEIR_NAME if ask_name else GREETINGS)[call.language]
+        standard = (ASK_THEIR_NAME if ask_name else HOW_CAN_I_HELP)[call.language]
     greeting = asyncio.create_task(
         write_greeting(settings, "" if ask_name else known, call.language)
     )
@@ -141,6 +142,8 @@ async def run_elder_call(
         nonlocal clock
         clock = asyncio.create_task(_end_on_time(call, parts, settings.max_call_seconds, outbound))
         text = await greeting or standard
+        if not call.opening:
+            text = f"{OPENING[call.language]} {text}"
         await parts.worker.queue_frame(TTSSpeakFrame(text))
 
     try:
@@ -494,16 +497,8 @@ async def run_outbound_call(
     """Talk to the place Purti has phoned, and report back what they said."""
     parent, errand = outbound.parent, outbound.errand
     watchers: list[asyncio.Task] = []
-    call = Call(
-        id=outbound.id,
-        session_id=parent.session_id,
-        language=errand.language,
-        store=parent.store,
-        elder_id=parent.elder_id,
-        other_line=parent,
-        panels=parent.panels,
-    )
-    parent.other_line = outbound.line = call
+    call = outbound.line or outbound.prepare_line()
+    parent.other_line = call
     outbound.answered.set()
     call.record("outbound_connected", "system", errand.who)
     if llm is None:
@@ -521,7 +516,13 @@ async def run_outbound_call(
         call.follow = parts.language.follow
         # While they hold, another language is somebody else in the room.
         parts.language.locked = lambda: outbound.on_hold
-        news = " ".join(["[Update] They have answered. Start speaking.", *outbound.news])
+        first = (
+            "They have heard your first words. Go on from there: say what you need, without "
+            "greeting or introducing yourself again."
+            if call.opening
+            else "Start speaking."
+        )
+        news = " ".join([f"[Update] They have answered. {first}", *outbound.news])
         opening = {"role": "user", "content": news}
         await parts.worker.queue_frame(LLMMessagesAppendFrame([opening], run_llm=True))
 
@@ -1081,6 +1082,11 @@ async def _converse(
 
     @transport.event_handler("on_client_connected")
     async def on_connected(_transport, _client) -> None:
+        if call.opening:
+            call.spoke(call.opening)
+            message = {"role": "assistant", "content": call.opening}
+            await worker.queue_frame(LLMMessagesAppendFrame([message], run_llm=False))
+            await record(roles.said, "agent", call.opening, call.language)
         await start(parts)
 
     @transport.event_handler("on_client_disconnected")
