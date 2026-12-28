@@ -245,17 +245,32 @@ def test_the_page_can_show_and_delete_what_is_remembered(monkeypatch):
     monkeypatch.setattr("worker.calls.run_elder_call", talk)
     client = TestClient(create_app(Settings(), ResilientStore(None)))
     page = "/visitors/session-1"
-    assert client.get(page).json() == {"name": "", "remembered": False, "recorded": False}
+    assert client.get(page).json() == {
+        "name": "",
+        "remembered": False,
+        "recorded": False,
+        "demo": False,
+    }
     for message in ({"name": "Test Person"}, {"name": ""}):
         with client.websocket_connect("/ws/voice/session-1", headers=ORIGIN) as socket:
             socket.send_json(message)
             while len(names) == 0 or (message["name"] == "" and len(names) == 1):
                 pass
     assert names == ["Test Person", "Test Person"]
-    assert client.get(page).json() == {"name": "Test Person", "remembered": True, "recorded": False}
+    assert client.get(page).json() == {
+        "name": "Test Person",
+        "remembered": True,
+        "recorded": False,
+        "demo": False,
+    }
     assert client.get("/visitors/session-2").json()["remembered"] is False
     assert client.delete(page).status_code == 204
-    assert client.get(page).json() == {"name": "", "remembered": False, "recorded": False}
+    assert client.get(page).json() == {
+        "name": "",
+        "remembered": False,
+        "recorded": False,
+        "demo": False,
+    }
     assert client.get("/visitors/bad!").status_code == 404
 
 

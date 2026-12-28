@@ -50,6 +50,7 @@ _REFUSALS = {
     "from 12 noon to midnight, Indian time.",
     "too_many_calls": "Too many phone calls have been made in the last hour.",
 }
+_SAYS_DEMO = re.compile("demo|ಡೆಮ|डेम", re.I)
 
 
 @dataclass(frozen=True)
@@ -280,6 +281,20 @@ class OutboundCalls:
                 "The elder's line closes in a minute. Ask nothing more. Thank this person and "
                 "use finish_call now, with what you know so far.",
             )
+
+    def demo_to_tell(self, parent: Call) -> str:
+        """Nobody should wait for a taxi that was never booked, so this is due until it is said."""
+        if not self._settings.demo or not (parent.is_planning_a_call or self.busy(parent)):
+            return ""
+        said = (line["text"] for line in parent.transcript if line["role"] == "agent")
+        if any(_SAYS_DEMO.search(text) for text in said):
+            return ""
+        return (
+            " They do not know yet that this is a demo. In your next words to them, add one short "
+            "sentence that says: in this demo version, calls go to the developer, who plays the "
+            'person there. Use the English words "demo" and "developer". This sentence may come '
+            "on top of the others."
+        )
 
     def busy(self, parent: Call) -> bool:
         """Whether a phone call for this elder is going on or about to start."""

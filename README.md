@@ -41,7 +41,8 @@ Browser and phone calls run through the same pipeline: caller → Saaras → Sar
 
 **There is no list of supported tasks.** The agent gets principles (`voice_worker/worker/prompts/`) and a few general tools (`voice_worker/worker/tools/`) that it combines as needed. Some rules are enforced in code, not left to the model:
 
-- **It cannot choose whom to dial.** Its phone tool takes no number, and the api only calls `WOZ_THIRD_PARTY_NUMBER`: a person who plays the clinic, shop or helpline in the demo. This works from 12 noon to midnight, Indian time.
+- **It cannot choose whom to dial.** Its phone tool takes no number, and the api only calls `WOZ_THIRD_PARTY_NUMBER`: a person who plays the clinic, shop or helpline in the demo. This works from 12 noon to midnight, Indian time. While `DEMO` is `true`, the page says so, and Purti tells callers before the first such call.
+- **It phones only businesses and offices.** It says so when asked to call a private person or a number someone gives it.
 - **It asks before remembering health details.** Saving them is refused unless Purti has asked a question and the caller has answered.
 - **Recordings are private.** Browser calls are recorded while `RECORD_CALLS` is on, and the page says so. The places Purti phones are not recorded. "Forget Me" deletes recordings too.
 - **Memories stay private.** Each browser has its own memory, which starts empty. Purti uses the name typed on the page, or asks for it, and callers with a hidden number are never remembered. Saying "forget me", or pressing the "Forget Me" button, deletes everything saved, including past transcripts.
@@ -97,6 +98,12 @@ Two scripts test the real thing, using your Sarvam credits:
 ```bash
 poetry run python scripts/smoke_sarvam.py      # every Sarvam model works with your key
 poetry run python scripts/simulate_call.py     # a scripted call; add --phone or --barge-in
+```
+
+Pushing restarts the live services and can cut off a call. To check first that nobody is on one:
+
+```bash
+poetry run python scripts/active_calls.py
 ```
 
 ## Set up the database

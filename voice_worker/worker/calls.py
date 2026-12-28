@@ -57,7 +57,12 @@ async def visitor(request: Request, response: Response, session_id: str) -> dict
     response.headers["Cache-Control"] = "no-store"
     state = request.app.state
     recorded = state.recordings is not None and state.settings.record_calls
-    return {"name": name, "remembered": remembered or talking, "recorded": recorded}
+    return {
+        "name": name,
+        "remembered": remembered or talking,
+        "recorded": recorded,
+        "demo": state.settings.demo,
+    }
 
 
 @router.delete("/visitors/{session_id}", status_code=204)

@@ -18,6 +18,12 @@ _CHOSEN = (
     "elder_wants_any_nearby_one",
     "i_picked_it_myself",
 )
+_ABOUT = (
+    "their_work_or_service",
+    "a_personal_chat_or_message",
+    "unknown_because_they_gave_only_digits",
+)
+_DIALLED = re.compile(r"\d[\d -]{5,}\d")
 _MEANT_FOR = ("answer_or_wish_for_the_place", "only_thanks", "elder_is_talking_to_purti")
 
 _CAN_BE_TRUE = ("yes", "impossible_or_a_joke")
@@ -34,6 +40,17 @@ def _odd_phone_number(message: str) -> str:
         if not found.startswith("+") and len(local) not in lengths:
             return f"The phone number has {len(digits)} digits, but it should have 10."
     return ""
+
+
+def _not_a_place(who: str, call_is_about: str) -> str:
+    if call_is_about == _ABOUT[0] and not _DIALLED.search(who):
+        return ""
+    return (
+        "Not called. You cannot make personal calls to family, friends or neighbours, or dial a "
+        "number that someone gives you. Tell the elder so plainly in one short sentence, and do "
+        "not ask for a name or number. If this was about someone's work, or the number of a "
+        "business, phone them by their name or trade instead."
+    )
 
 
 def _ask_for(who: str, missing: list[str]) -> str:
@@ -84,7 +101,9 @@ def phone_call_tools(call: Call, outbound: OutboundCalls, settings: Settings) ->
         call.call_planned = place, len(call.transcript)
         return missing
 
-    async def prepare_phone_call(what_they_want: str, place: str) -> Result:
+    async def prepare_phone_call(what_they_want: str, place: str, call_is_about: str) -> Result:
+        if refusal := _not_a_place(place, call_is_about):
+            return {"error": refusal}
         # A call that is under way needs the elder's attention more than the next one does.
         missing = [] if outbound.busy(call) else await prepare(place, what_they_want)
         if missing:
@@ -94,6 +113,7 @@ def phone_call_tools(call: Call, outbound: OutboundCalls, settings: Settings) ->
     async def make_phone_call(
         elders_words: str,
         who: str,
+        call_is_about: str,
         place_choice: str,
         goal: str,
         speak: str,
@@ -101,6 +121,8 @@ def phone_call_tools(call: Call, outbound: OutboundCalls, settings: Settings) ->
         background: str = "",
     ) -> Result:
         nonlocal asked_at, unanswered
+        if refusal := _not_a_place(who, call_is_about):
+            return {"error": refusal}
         # In a long call the model may go back to an old wish instead of hearing the new one.
         stale = not call.news_came and not call.elder_said(elders_words, just_now=True)
         if stale and first_time("call"):
@@ -137,7 +159,10 @@ def phone_call_tools(call: Call, outbound: OutboundCalls, settings: Settings) ->
             background = f"{background}\nThey may ask for: {'; '.join(known)}".strip()
         unanswered = None
         call.call_planned = None
-        return await outbound.start(call, Errand(who, goal, speak, background, call_back))
+        result = await outbound.start(call, Errand(who, goal, speak, background, call_back))
+        if "advice" in result:
+            result["advice"] += outbound.demo_to_tell(call)
+        return result
 
     async def tell_phone_call(
         elders_words: str, message: str, meant_for: str, can_be_true: str
@@ -210,6 +235,14 @@ def phone_call_tools(call: Call, outbound: OutboundCalls, settings: Settings) ->
         "elder does not want it or that place any more.",
         run=stop_phone_call,
     )
+    about_label = {
+        "type": "string",
+        "enum": list(_ABOUT),
+        "description": "What the call is about. Asking a tailor, plumber, doctor or shop for "
+        "something they do or sell is their_work_or_service, also if the elder knows them by name. "
+        "Greeting or telling something to family, a friend or a neighbour is "
+        "a_personal_chat_or_message.",
+    }
     make = Tool(
         name="make_phone_call",
         description="Phone a hospital, shop, office or helpline to get something done or find "
@@ -230,6 +263,7 @@ def phone_call_tools(call: Call, outbound: OutboundCalls, settings: Settings) ->
                 "description": "Who to call, e.g. City Hospital reception. "
                 "Use the same name as before for the same place.",
             },
+            "call_is_about": about_label,
             "place_choice": {
                 "type": "string",
                 "enum": list(_CHOSEN),
@@ -281,6 +315,7 @@ def phone_call_tools(call: Call, outbound: OutboundCalls, settings: Settings) ->
                 "type": "string",
                 "description": "The place they named, or its kind, such as a taxi company",
             },
+            "call_is_about": about_label,
         },
         slow=True,
     )

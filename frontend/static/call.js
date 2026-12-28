@@ -8,12 +8,13 @@ const button = document.getElementById("call");
 const languageSelect = document.getElementById("language");
 const nameInput = document.getElementById("name");
 const recordedNotice = document.getElementById("recorded");
+const demoNotice = document.getElementById("demo");
 const forgetButton = document.getElementById("forget");
 const callStatus = document.getElementById("call-status");
 const examples = document.getElementById("examples");
 
 let call = null;
-let visitor = { name: "", remembered: false, recorded: false };
+let visitor = { name: "", remembered: false, recorded: false, demo: false };
 
 const EXAMPLES = {
   "kn-IN": [
@@ -108,6 +109,7 @@ function showVisitor() {
   if (visitor.name) nameInput.value = visitor.name;
   nameInput.disabled = busy || visitor.name !== "";
   recordedNotice.hidden = !visitor.recorded;
+  demoNotice.hidden = !visitor.demo;
   forgetButton.hidden = !visitor.remembered;
   forgetButton.disabled = busy;
 }

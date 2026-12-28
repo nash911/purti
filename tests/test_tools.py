@@ -101,6 +101,7 @@ async def rows(call, table):
 CALL = {
     "elders_words": "Call the hospital",
     "who": "City Hospital",
+    "call_is_about": "their_work_or_service",
     "place_choice": "elder_asked_for_it",
     "goal": "OPD hours?",
     "speak": "kn-IN",
@@ -1000,6 +1001,7 @@ async def test_a_prepared_call_waits_for_the_answers(call, settings, outbound, m
     toolbox = elder_toolbox(call, settings, outbound)
     say(call, "elder", "Call the hospital")
     wish = {"what_they_want": "An appointment", "place": "an eye clinic"}
+    wish["call_is_about"] = CALL["call_is_about"]
     assert (await toolbox.execute("prepare_phone_call", wish))["ask_the_elder"] == ["which day"]
     assert "which day" in (await toolbox.execute("make_phone_call", CALL))["error"]
     call.last_heard = time.monotonic()
@@ -1487,3 +1489,32 @@ async def test_the_backup_search_is_used_only_when_exa_fails(settings, monkeypat
 )
 def test_a_mobile_number_has_ten_digits(message, is_odd):
     assert bool(_odd_phone_number(message)) is is_odd
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"who": "Ravi", "call_is_about": "a_personal_chat_or_message"},
+        {"who": "that number", "call_is_about": "unknown_because_they_gave_only_digits"},
+        {"who": "the shop at 90000 00001"},
+    ],
+)
+async def test_only_places_that_serve_the_public_are_phoned(call, settings, outbound, changes):
+    say(call, "elder", "Call the hospital")
+    toolbox = elder_toolbox(call, settings, outbound)
+    result = await toolbox.execute("make_phone_call", CALL | changes)
+    assert "personal calls" in result["error"] and not outbound.busy(call)
+
+
+def test_callers_are_told_about_the_demo_before_the_first_call(call, settings):
+    told = "do not know yet that this is a demo"
+    demo = OutboundCalls(settings.model_copy(update={"demo": True}))
+    real = OutboundCalls(settings.model_copy(update={"demo": False}))
+    assert told not in reminder(call, demo)  # Nothing is being phoned.
+    call.call_planned = "City Hospital", len(call.transcript)
+    assert told in reminder(call, demo)
+    assert told not in reminder(call, real)
+    say(call, "agent", "ಇದು demo, ಕರೆ developer ಗೆ ಹೋಗುತ್ತದೆ.")
+    assert told not in reminder(call, demo)
+    assert "developer" in elder_prompt("", Toolbox(call, []), demo=True)
+    assert "developer" not in elder_prompt("", Toolbox(call, []))

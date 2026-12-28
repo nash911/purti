@@ -145,7 +145,7 @@ async def run_elder_call(
             llm
             or LiteLLMService(
                 settings,
-                elder_prompt(known, toolbox),
+                elder_prompt(known, toolbox, settings.demo),
                 lambda: reminder(call, outbound, "web_search" in toolbox),
                 has_time_to_think=lambda: call.reacting_to_news,
                 papers=lambda: papers_of(call),
@@ -242,6 +242,13 @@ async def _say_when_quiet(
     await parts.worker.queue_frame(TTSSpeakFrame(phrases[call.language]))
 
 
+_DEMO = """# This is a demo version
+In this version, every phone call you make to a place is diverted to the developer, who role-plays \
+the person there. So nothing is really booked, ordered or changed. Phone places as usual, but be \
+open about this: say it once before the first call, and again whenever they ask whom you phone or \
+seem to rely on the result. Everything else you do, such as looking things up, is real."""
+
+
 def elder_toolbox(call: Call, settings: Settings, outbound: OutboundCalls) -> Toolbox:
     tools = [
         weather_tool(call, settings),
@@ -262,7 +269,7 @@ def elder_toolbox(call: Call, settings: Settings, outbound: OutboundCalls) -> To
     return Toolbox(call, tools)
 
 
-def elder_prompt(known: str, toolbox: Toolbox) -> str:
+def elder_prompt(known: str, toolbox: Toolbox, demo: bool = False) -> str:
     now = datetime.now(_INDIA)
     today = f"This call started on {now:%A, %d %B %Y, %I:%M %p}, India.\n{coming_days(now)}"
     parts = [
@@ -271,6 +278,8 @@ def elder_prompt(known: str, toolbox: Toolbox) -> str:
     ]
     if "web_search" not in toolbox:
         parts.append("You cannot search the web at the moment. Offer to phone the place instead.")
+    if demo:
+        parts.append(_DEMO)
     parts.append(
         "# What you know about them\nThey are a senior citizen.\n"
         f"{known or 'Nothing else yet. This is a new caller.'}"
@@ -406,6 +415,7 @@ def reminder(call: Call, outbound: OutboundCalls | None = None, can_search: bool
         "If a tool can find this out, call it now, without words and without asking anything "
         "first. If they want something booked, ordered, repaired or arranged, or a place phoned, "
         "that tool is prepare_phone_call."
+        f"{outbound.demo_to_tell(call) if outbound else ''}"
     ).strip()
 
 

@@ -50,6 +50,8 @@ class Settings(BaseSettings):
     twilio_auth_token: SecretStr | None = None
     purti_phone_number: str | None = None
 
+    # Purti then tells people that the developer plays every place it phones.
+    demo: bool = False
     # The only number the agent can call: a person who plays the clinic, shop or helpline.
     woz_third_party_number: SecretStr | None = None
     max_third_party_calls_per_hour: int = Field(default=20, ge=0)
