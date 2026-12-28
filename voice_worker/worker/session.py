@@ -218,7 +218,7 @@ def elder_toolbox(call: Call, settings: Settings, outbound: OutboundCalls) -> To
         explain_document_tool(call, settings),
         *phone_call_tools(call, outbound),
         *memory_tools(call),
-        emergency_tool(call),
+        emergency_tool(call, settings),
     ]
     if settings.exa_api_key or settings.search_api_key:
         tools = [web_search_tool(call, settings), schemes_tool(settings), *tools]
@@ -369,7 +369,7 @@ async def run_outbound_call(
             THIRD_PARTY,
             speak_first,
             pauses=_THIRD_PARTY_PAUSES,
-            recorder=Relay(parent.panels, parent.session_id) if parent.panels else None,
+            recorder=Relay(parent.panels, call) if parent.panels else None,
         )
     finally:
         for watcher in watchers:

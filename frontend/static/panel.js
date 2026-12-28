@@ -121,7 +121,19 @@ const SHOW = {
   },
   document_received: () => add("tool", make("span", "", "Reading the notice with Sarvam Document AI")),
   translation: notice,
-  emergency_flag: ({ text }) => add("alert", make("strong", "", "Purti noticed a possible emergency"), make("span", "", text)),
+  emergency_flag: ({ text, payload }) => {
+    const card = add("alert", make("strong", "", "Purti noticed a possible emergency"), make("span", "", `“${text}”`));
+    if (!payload.alert) return;
+    card.append(
+      make("strong", "simulated", "SIMULATED ALERT: no real family member was contacted"),
+      make("span", "", "In the real product, the family contact would get a message now with these words."),
+    );
+  },
+  system: ({ payload }) => {
+    if (!payload.phone_linked) return;
+    add("mark", make("span", "", "Your phone call is linked"));
+    document.dispatchEvent(new Event("purti:linked"));
+  },
 };
 
 function hear(data) {

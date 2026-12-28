@@ -11,9 +11,10 @@ from loguru import logger as pipecat_logger
 
 from purti_shared.config import Settings, get_settings
 from purti_shared.db import ResilientStore, create_store
+from purti_shared.limits import HourlyLimits
 
 from .calls import router
-from .notices import Limits
+from .link_codes import LinkCodes
 from .notices import router as notices
 from .outbound import OutboundCalls
 from .panel import Panels
@@ -41,9 +42,11 @@ def create_app(settings: Settings | None = None, store: ResilientStore | None = 
     app.state.settings = settings
     app.state.store = store
     app.state.active_calls = 0
-    app.state.browser_calls = {}
+    app.state.elder_calls = {}
     app.state.panels = Panels()
-    app.state.notice_limits = Limits()
+    app.state.notice_limits = HourlyLimits()
+    app.state.code_limits = HourlyLimits()
+    app.state.link_codes = LinkCodes()
     app.state.recordings = create_recordings(settings)
     app.state.outbound = OutboundCalls(settings)
     app.add_middleware(

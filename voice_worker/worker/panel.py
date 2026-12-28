@@ -67,14 +67,14 @@ async def _send_all(waiting: asyncio.Queue, websocket: WebSocket) -> None:
 class Relay(FrameProcessor):
     """Lets the visitor hear both sides of a phone call. Goes after the transport output."""
 
-    def __init__(self, panels: Panels, session_id: str):
+    def __init__(self, panels: Panels, call: Any):
         super().__init__()
-        self._panels, self._session_id = panels, session_id
+        self._panels, self._call = panels, call  # Its page can change during the call.
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
         if isinstance(frame, InputAudioRawFrame):
-            self._panels.show(self._session_id, _PLACE + frame.audio)
+            self._panels.show(self._call.session_id, _PLACE + frame.audio)
         elif isinstance(frame, OutputAudioRawFrame):
-            self._panels.show(self._session_id, _PURTI + frame.audio)
+            self._panels.show(self._call.session_id, _PURTI + frame.audio)
         await self.push_frame(frame, direction)

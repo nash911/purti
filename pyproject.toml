@@ -16,6 +16,8 @@ dependencies = [
   "sarvamai (>=0.1.28)",
   "twilio (>=9)",
   "python-multipart (>=0.0.37,<0.0.38)",
+  "phonenumbers (>=9.0.46,<10.0.0)",
+  "segno (>=1.6.6,<2.0.0)",
 ]
 
 [tool.poetry]

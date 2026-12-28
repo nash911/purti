@@ -1,7 +1,6 @@
 """Webhooks that Twilio calls for phone calls."""
 
 import logging
-import re
 from datetime import UTC, datetime
 from typing import Annotated
 from uuid import uuid4
@@ -12,15 +11,10 @@ from twilio.request_validator import RequestValidator
 from purti_shared.db import ResilientStore, Row
 
 from ..deps import AppSettings, Store
-from ..services.telephony import stream_twiml
+from ..services.telephony import is_reachable, stream_twiml
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/telephony")
-
-_PHONE_NUMBER = re.compile(r"\+[1-9]\d{7,14}")
-# What Twilio sends when the caller hides their number. Many people share these, so they must
-# never be linked to one person's memories.
-_WITHHELD_NUMBERS = {"+266696687", "+86282452253", "+7378742833", "+2562533", "+8656696"}
 
 # Twilio's final call statuses, as stored in calls.status.
 _FINAL_STATUSES = {
@@ -76,7 +70,7 @@ async def inbound_call(form: TwilioForm, settings: AppSettings, store: Store) ->
 
 async def _elder_with_number(store: ResilientStore, number: str) -> Row | None:
     """Find the caller's profile, or start one so Purti can remember them next time."""
-    if number in _WITHHELD_NUMBERS or not _PHONE_NUMBER.fullmatch(number):
+    if not is_reachable(number):
         return None
     known = await store.fetch("elders", {"phone_e164": number}, limit=1)
     if known.rows:

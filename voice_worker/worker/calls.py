@@ -13,7 +13,6 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from pipecat.runner.utils import parse_telephony_websocket
 from pipecat.serializers.base_serializer import FrameSerializer
-from pipecat.serializers.twilio import TwilioFrameSerializer
 from pipecat.transports.websocket.fastapi import (
     FastAPIWebsocketParams,
     FastAPIWebsocketTransport,
@@ -26,6 +25,7 @@ from purti_shared.stream_tokens import is_valid_stream_token
 
 from .browser_audio import BrowserSerializer
 from .language import SUPPORTED
+from .link_codes import Keypad, PhoneSerializer
 from .memory import forget_elder, visitor_elder, what_is_remembered
 from .outbound import OutboundCalls
 from .pipeline import BROWSER_AUDIO, PHONE_AUDIO
@@ -78,6 +78,15 @@ async def forget_visitor(request: Request, session_id: str) -> None:
             raise HTTPException(503, "Some recordings could not be deleted yet") from None
 
 
+@router.post("/visitors/{session_id}/link-code")
+async def link_code(request: Request, session_id: str) -> dict[str, str]:
+    """A code to type on the phone, so that the page shows that call."""
+    visitor_of(request, session_id)
+    if not request.app.state.code_limits.allow({session_id: 20, "": 1000}):
+        raise HTTPException(429, "Please try again in an hour.")
+    return {"code": request.app.state.link_codes.issue(session_id)}
+
+
 @router.websocket("/ws/panel/{session_id}")
 async def panel(websocket: WebSocket, session_id: str) -> None:
     """Everything that happens for this visitor, as it happens."""
@@ -128,13 +137,13 @@ async def browser_call(websocket: WebSocket, session_id: str, language: str = "k
         if recordings := state.recordings:
             call.delete_recordings = partial(recordings.delete_all, call.elder_id)
             recorder = Recorder(call, recordings) if settings.record_calls else None
-        state.browser_calls[call.id] = call
+        state.elder_calls[call.id] = call
         try:
             await run_elder_call(
                 call, transport, BROWSER_AUDIO, settings, state.outbound, recorder=recorder
             )
         finally:
-            del state.browser_calls[call.id]
+            del state.elder_calls[call.id]
 
 
 async def _typed_name(websocket: WebSocket) -> str:
@@ -170,7 +179,7 @@ async def phone_call(websocket: WebSocket, call_id: UUID) -> None:
         await store.update(
             "calls", {"id": str(call_id)}, {"external_interaction_id": stream["stream_id"]}
         )
-        serializer = TwilioFrameSerializer(
+        serializer = PhoneSerializer(
             stream_sid=stream["stream_id"],
             call_sid=stream["call_id"],
             account_sid=settings.twilio_account_sid,
@@ -195,8 +204,23 @@ async def phone_call(websocket: WebSocket, call_id: UUID) -> None:
             store=store,
             elder_id=parameters.get("elder_id"),
             panels=websocket.app.state.panels,
+            by_phone=True,
         )
-        await run_elder_call(call, transport, PHONE_AUDIO, settings, outbound)
+        state = websocket.app.state
+        if SESSION_ID.fullmatch(session_id := parameters.get("session_id", "")):
+            # They asked on the page to be called, so this is the same person.
+            call.session_id = session_id
+            call.elder_id = await visitor_elder(store, settings, session_id)
+            await store.update("calls", {"id": call.id}, {"elder_id": call.elder_id})
+            if recordings := state.recordings:
+                call.delete_recordings = partial(recordings.delete_all, call.elder_id)
+        else:
+            serializer.keypad = Keypad(call, state.link_codes)
+        state.elder_calls[call.id] = call
+        try:
+            await run_elder_call(call, transport, PHONE_AUDIO, settings, outbound)
+        finally:
+            del state.elder_calls[call.id]
 
 
 def _transport(

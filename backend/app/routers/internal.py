@@ -10,13 +10,19 @@ from pydantic import BaseModel, ConfigDict
 
 from ..deps import AppSettings, InternalRequest, Store
 from ..services.telephony import (
+    can_call_back,
     can_place_calls,
+    is_reachable,
     masked,
     place_third_party_call,
+    send_alert,
     third_party_window_is_open,
 )
 
 logger = logging.getLogger(__name__)
+
+# Where a call's row has the number of the person Purti helps. Browser calls have none.
+_THEIR_NUMBER = {"phone_inbound": "caller_number", "callback": "callee_number"}
 
 
 def require_internal(internal: InternalRequest) -> None:
@@ -27,7 +33,7 @@ def require_internal(internal: InternalRequest) -> None:
 router = APIRouter(prefix="/internal", dependencies=[Depends(require_internal)])
 
 
-class OutboundCallRequest(BaseModel):
+class ForCall(BaseModel):
     """Has no phone number, and refuses unknown fields, so nobody can ask for one."""
 
     model_config = ConfigDict(extra="forbid")
@@ -37,7 +43,7 @@ class OutboundCallRequest(BaseModel):
 
 @router.post("/outbound-call")
 async def outbound_call(
-    body: OutboundCallRequest, request: Request, settings: AppSettings, store: Store
+    body: ForCall, request: Request, settings: AppSettings, store: Store
 ) -> dict[str, str]:
     """Call the third party for a `calls` row that the voice worker has already created."""
     if not can_place_calls(settings):
@@ -60,6 +66,32 @@ async def outbound_call(
         {"external_attempt_id": call_sid, "outbound_display_number": number},
     )
     return {"number": number}
+
+
+@router.post("/emergency-alert", status_code=204)
+async def emergency_alert(
+    body: ForCall, request: Request, settings: AppSettings, store: Store
+) -> None:
+    """Send the pretend family alert to the person on this call, and to nobody else."""
+    if not can_call_back(settings):
+        raise HTTPException(503, "not_configured")
+    call_id = str(body.call_id)
+    found = await store.fetch("calls", {"id": call_id}, limit=1)
+    call = found.rows[0] if found.rows else {}
+    number = call.get(_THEIR_NUMBER.get(call.get("channel"), "")) or ""
+    if not is_reachable(number):
+        raise HTTPException(409, "no_number")
+    if not request.app.state.alerts.allow({call_id: 1, number: 3, "all": 30}):
+        raise HTTPException(429, "too_many_alerts")
+    flags = await store.fetch(
+        "emergency_flags", {"call_id": call_id}, order_by="created_at", desc=True, limit=1
+    )
+    evidence = flags.rows[0].get("evidence") if flags.rows else ""
+    try:
+        await send_alert(settings, number, evidence or "")
+    except Exception as error:
+        logger.error("Could not send an alert: %s", getattr(error, "code", type(error).__name__))
+        raise HTTPException(502, "alert_failed") from None
 
 
 def _count_call(recent: deque[float], limit: int) -> None:

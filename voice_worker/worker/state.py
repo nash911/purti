@@ -55,6 +55,8 @@ class Call:
     # Waits until nobody is speaking. Set once the call is running.
     quiet: Callable[[], Awaitable[None]] | None = None
     last_heard: float = 0.0  # When the other person last spoke, on the monotonic clock.
+    by_phone: bool = False
+    family_alerted: bool = False
     other_line: "Call | None" = None  # The call that runs alongside this one.
     nudged_at: float = -1.0  # `last_heard` when Purti was last reminded of a promise.
     # What they have just said, before it is certain that they have finished.

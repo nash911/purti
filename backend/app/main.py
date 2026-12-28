@@ -10,8 +10,9 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from purti_shared.config import Settings, get_settings
 from purti_shared.db import ResilientStore, create_store
+from purti_shared.limits import HourlyLimits
 
-from .routers import elders, health, internal, telephony
+from .routers import callback, elders, health, internal, telephony
 
 
 def create_app(settings: Settings | None = None, store: ResilientStore | None = None) -> FastAPI:
@@ -35,6 +36,8 @@ def create_app(settings: Settings | None = None, store: ResilientStore | None = 
     app.state.settings = settings
     app.state.store = store
     app.state.third_party_calls = deque()  # When each recent call was placed.
+    app.state.callbacks = HourlyLimits()
+    app.state.alerts = HourlyLimits()
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.web_origins,
@@ -44,6 +47,7 @@ def create_app(settings: Settings | None = None, store: ResilientStore | None = 
     app.include_router(health.router)
     app.include_router(elders.router)
     app.include_router(telephony.router)
+    app.include_router(callback.router)
     app.include_router(internal.router)
     return app
 

@@ -43,6 +43,28 @@
         <p id="window" class="note"></p>
       </section>
 
+      <section class="card" aria-labelledby="phone-title">
+        <h2 id="phone-title">Talk by phone</h2>
+        <form id="callback-form">
+          <label for="phone-number">Your phone number</label>
+          <div class="with-button">
+            <input id="phone-number" type="tel" autocomplete="tel" placeholder="+91" maxlength="40" required>
+            <button type="submit" class="quiet">Call me</button>
+          </div>
+        </form>
+        <p id="callback-status" role="status"></p>
+        <p class="note">Free for you, at any hour. The live view follows the call.</p>
+        <div id="scan" class="scan" hidden>
+          <img id="qr" alt="QR code that opens your phone's calling app with Purti's number" width="150" height="150">
+          <div>
+            <p>Or scan this to call <a id="purti-number"></a>.</p>
+            <p class="note">This is a US number, so international charges may apply. “Call me” is free.</p>
+            <button id="get-code" type="button" class="quiet">Show that call here too</button>
+            <p id="link-code" role="status"></p>
+          </div>
+        </div>
+      </section>
+
       <section class="card" aria-labelledby="notices-title">
         <h2 id="notices-title">Show Purti a notice</h2>
         <p class="banner">This upload/link simulates the agent's email inbox connection in the real product.</p>
@@ -85,5 +107,6 @@
   <script src="/app.js"></script>
   <script src="/call.js" type="module"></script>
   <script src="/notices.js" type="module"></script>
+  <script src="/phone.js" type="module"></script>
 </body>
 </html>

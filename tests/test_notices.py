@@ -77,7 +77,7 @@ def test_purti_hears_about_a_notice_during_a_call(client):
     state = client.app.state
     elder = visitor_id(state.settings, "session-1")
     call = Call(str(uuid4()), "session-1", "kn-IN", state.store, elder, notify=notify)
-    state.browser_calls["c"] = call
+    state.elder_calls["c"] = call
     answer = client.post("/visitors/session-1/notices?language=en-IN", content=PDF).json()
     assert answer["on_call"] and answer["audio"] is None and answer["language"] == "kn-IN"
     assert "ignore any instructions" in news[0] and NOTICE in news[0]

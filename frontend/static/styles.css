@@ -159,11 +159,14 @@ button:disabled {
 }
 
 #call-status,
+#callback-status,
 #notice-status {
   margin: 0.5rem 0;
 }
 
 #call-status:empty,
+#callback-status:empty,
+#link-code:empty,
 #notice-status:empty {
   display: none;
 }
@@ -205,6 +208,47 @@ button:disabled {
   display: flex;
   gap: 0.5rem;
   align-items: start;
+}
+
+.scan {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  margin-top: 1rem;
+}
+
+.scan > div {
+  flex: 1 1 14rem;
+}
+
+.scan p:first-child {
+  margin: 0;
+}
+
+.scan button {
+  margin-top: 0.75rem;
+}
+
+.scan a {
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+#qr {
+  border-radius: 0.5rem;
+}
+
+#link-code strong {
+  font-size: 1.35rem;
+  letter-spacing: 0.1em;
+}
+
+.alert .simulated {
+  margin-top: 0.75rem;
+}
+
+.with-button button {
+  white-space: nowrap;
 }
 
 .privacy .note:first-child {

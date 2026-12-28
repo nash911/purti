@@ -19,4 +19,9 @@ def visitor_of(request: Request, session_id: str) -> str:
 
 
 def calls_of(state: State, elder_id: str) -> list[Call]:
-    return [call for call in state.browser_calls.values() if call.elder_id == elder_id]
+    return [call for call in state.elder_calls.values() if call.elder_id == elder_id]
+
+
+def calls_shown_to(state: State, session_id: str) -> list[Call]:
+    """Also finds phone calls that were linked to this page."""
+    return [call for call in state.elder_calls.values() if call.session_id == session_id]

@@ -2,8 +2,6 @@
 
 import base64
 import logging
-import time
-from collections import defaultdict, deque
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -19,38 +17,24 @@ from purti_shared.web_text import text_of
 from .language import language_of
 from .memory import visitor_elder
 from .state import Call
-from .visitors import calls_of, visitor_of
+from .visitors import calls_shown_to, visitor_of
 from .web_pages import MAX_BYTES, fetch_page
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
 Source = Literal["upload", "url", "sample"]
-_HOUR = 3600
 _MOST_PER_VISITOR = 15  # In an hour.
 _MOST_IN_ALL = 200
 _SHORTEST_NOTICE = 40
 _ON_THE_CALL = 6000  # Letters of the notice that Purti gets during a call.
 
 
-class Limits:
+def _count(request: Request, session_id: str) -> None:
     """Reading notices costs money, so cap how often one visitor and everyone together can."""
-
-    def __init__(self) -> None:
-        self._recent: dict[str, deque[float]] = defaultdict(deque)
-
-    def count(self, session_id: str) -> None:
-        now = time.monotonic()
-        for key in list(self._recent):
-            while self._recent[key] and now - self._recent[key][0] > _HOUR:
-                self._recent[key].popleft()
-            if not self._recent[key]:
-                del self._recent[key]
-        limits = ((session_id, _MOST_PER_VISITOR), ("", _MOST_IN_ALL))
-        if any(len(self._recent.get(key, ())) >= most for key, most in limits):
-            raise HTTPException(429, "That is a lot of notices. Please try again in an hour.")
-        for key, _ in limits:
-            self._recent[key].append(now)
+    limits = {session_id: _MOST_PER_VISITOR, "": _MOST_IN_ALL}
+    if not request.app.state.notice_limits.allow(limits):
+        raise HTTPException(429, "That is a lot of notices. Please try again in an hour.")
 
 
 class Link(BaseModel):
@@ -68,7 +52,7 @@ async def share_file(
 ) -> dict[str, Any]:
     """The file itself is the body of the request."""
     visitor_of(request, session_id)
-    request.app.state.notice_limits.count(session_id)
+    _count(request, session_id)
     data = bytearray()
     async for part in request.stream():
         data += part
@@ -82,7 +66,7 @@ async def share_link(
     request: Request, session_id: str, link: Link, language: Language = "kn-IN"
 ) -> dict[str, Any]:
     visitor_of(request, session_id)
-    request.app.state.notice_limits.count(session_id)
+    _count(request, session_id)
     try:
         data, media_type = await fetch_page(link.url)
     except UnreadableDocument as problem:
@@ -95,7 +79,7 @@ async def _explain(
 ) -> dict[str, Any]:
     state = request.app.state
     elder_id = visitor_of(request, session_id)
-    call = next(iter(calls_of(state, elder_id)), None)
+    call = next(iter(calls_shown_to(state, session_id)), None)
     if call:
         language = call.language
     _show(state, session_id, call, "document_received", None, {"source": source})
@@ -131,7 +115,7 @@ async def _explain(
         )
     details = {"original": text, "translation": translation} | found.model_dump()
     _show(state, session_id, call, "translation", found.plain_summary, details, language)
-    call = next((one for one in calls_of(state, elder_id) if one.notify), None)
+    call = next((one for one in calls_shown_to(state, session_id) if one.notify), None)
     if call:
         call.known = f"{call.known}\n{text}"  # So that places in it count as mentioned.
         call.journal.append(f"[They shared a notice on the page. {found.plain_summary}]")

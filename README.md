@@ -6,7 +6,7 @@ Built for the Sarvam Year-End Hackathon 2026, "Stop Procrastinating" track.
 
 Official notices, clinic calls and travel checks get put off because apps and English forms are exhausting. Purti takes a spoken request in Kannada, Hindi, Indian English or a mix of them, then explains the notice, looks up the answer or makes the phone call.
 
-> **Status:** in development. Purti can talk in the browser or by phone, search the web, phone a place for you, explain a notice you read aloud or share on the page, and remember you between calls. A live view shows what it is doing. Callbacks come next.
+> **Status:** in development. Purti can talk in the browser or by phone, search the web, phone a place for you, explain a notice you read aloud or share on the page, and remember you between calls. It can call you, or you can scan a code to call it. A live view shows what it is doing.
 
 ## How it is built
 
@@ -49,6 +49,11 @@ Browser and phone calls run through the same pipeline: caller → Saaras → Sar
 **Notices can be shared on the page,** as a file, a link or one of three made-up samples. This stands in for the email inbox that the real product would connect to. Purti says what the notice asks for, by when, and what happens otherwise. During a call it brings up the notice by itself and answers questions about it. Links can only lead to public addresses, never into our own network (`voice_worker/worker/web_pages.py`).
 
 **The live view** (`voice_worker/worker/panel.py`) shows each visitor their own conversation, what Purti looks up, and both sides of its phone calls, which they can also hear.
+
+**Three ways to talk:** the button on the page, "Call me", or a QR code that opens the phone's calling app. Someone who calls from the QR code can key in a code from the page to see that call there too (`voice_worker/worker/link_codes.py`).
+
+- **"Call me" is separate from the agent** (`backend/app/routers/callback.py`). Only the page can use it, for ordinary numbers in the countries in `CALLBACK_ALLOWED_COUNTRY_CODES`, and only a few times an hour for each visitor, number and network address.
+- **Emergencies:** if someone sounds in danger, Purti stays calm and points them to 112. The family alert is only simulated: it appears in the live view, and on a phone call it is also sent as a text message to the caller's own number. No family member is ever contacted.
 
 **Purti works on two calls at once.** While it is on the phone with a clinic or shop, it can put them on hold, ask the caller something, and carry on with the same call. They hold for as long as the caller is taking part. If an answer comes too late, Purti phones the place back.
 

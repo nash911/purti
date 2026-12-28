@@ -59,6 +59,9 @@ class Settings(BaseSettings):
     # Turn off while developing, to place calls at any hour.
     third_party_window_enforced: bool = True
 
+    # Which countries visitors can ask to be called in, such as "91,46".
+    callback_allowed_country_codes: str = "91"
+
     exa_api_key: SecretStr | None = None
     search_api_key: SecretStr | None = None  # For Tavily, used when Exa does not answer.
     # Needs "Places API (New)", "Routes API" and "Air Quality API".
@@ -79,6 +82,11 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.app_env.lower() == "production"
+
+    @property
+    def callback_country_codes(self) -> list[int]:
+        codes = self.callback_allowed_country_codes.replace("+", "").split(",")
+        return [int(code) for code in codes if code.strip().isdigit()]
 
     @property
     def web_origins(self) -> list[str]:

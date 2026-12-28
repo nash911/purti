@@ -61,6 +61,16 @@ ARE_YOU_THERE: dict[Language, str] = {
     "hi-IN": "हैलो, क्या आपको मेरी आवाज़ आ रही है?",
     "en-IN": "Hello, can you hear me?",
 }
+PHONE_IS_LINKED: dict[Language, str] = {
+    "kn-IN": "ಸರಿ, ಈ ಕರೆ ಈಗ ವೆಬ್ ಪುಟದಲ್ಲಿ ಕಾಣಿಸುತ್ತದೆ.",
+    "hi-IN": "ठीक है, अब यह कॉल वेब पेज पर दिखेगी।",
+    "en-IN": "Done, this call now shows on the web page.",
+}
+CODE_IS_WRONG: dict[Language, str] = {
+    "kn-IN": "ಆ ಕೋಡ್ ಸರಿಯಾಗಿಲ್ಲ. ದಯವಿಟ್ಟು ಮತ್ತೆ ಒತ್ತಿ.",
+    "hi-IN": "वह कोड सही नहीं है। कृपया फिर से दबाइए।",
+    "en-IN": "That code is not right. Please key it in again.",
+}
 TIME_IS_NEARLY_UP: dict[Language, str] = {
     "kn-IN": "ಈ ಕರೆ ಇನ್ನು ಸುಮಾರು ಒಂದು ನಿಮಿಷದಲ್ಲಿ ಮುಗಿಯುತ್ತದೆ. ಉಳಿದಿದ್ದನ್ನು ಮತ್ತೆ ಕರೆ ಮಾಡಿ ಕೇಳಬಹುದು.",
     "hi-IN": "यह कॉल अब लगभग एक मिनट में ख़त्म होगी। बाकी बातें आप फिर से कॉल करके पूछ सकते हैं।",
