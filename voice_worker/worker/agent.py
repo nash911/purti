@@ -35,9 +35,12 @@ class LiteLLMService(OpenAILLMService):
         has_time_to_think: Callable[[], bool] = lambda: False,
         papers: Callable[[], str] = lambda: "",
         always_use_a_tool: bool = False,
+        clean: Callable[[str], str] | None = None,
     ):
         """`reminder` is added to every request, after the conversation, and never saved.
         `papers` is added to the prompt, and can grow during the call.
+
+        `clean` removes from every request what the model must not see.
 
         With `always_use_a_tool` even speaking is a tool, so that code can check every sentence.
         Left the choice, the model often just talks, and then makes up what it does not know.
@@ -57,6 +60,7 @@ class LiteLLMService(OpenAILLMService):
         self._has_time_to_think = has_time_to_think
         self._papers = papers
         self._always_use_a_tool = always_use_a_tool
+        self._clean = clean
         self._replies_underway = 0
         self._replied_at = -_SECONDS_UNTIL_HEARD
 
@@ -91,6 +95,8 @@ class LiteLLMService(OpenAILLMService):
         settings = self._purti_settings if self._has_time_to_think() else self._quick_settings
         if self._reminder:
             messages = with_reminder(messages, self._reminder())
+        if self._clean:
+            messages = [_cleaned(message, self._clean) for message in messages]
         return _chunks(lambda: stream_chat(settings, messages, **options))
 
 
@@ -104,6 +110,19 @@ def with_reminder(messages: list[dict[str, Any]], reminder: str) -> list[dict[st
             }
             return [*messages[:index], noted, *messages[index + 1 :]]
     return messages
+
+
+def _cleaned(message: dict[str, Any], clean: Callable[[str], str]) -> dict[str, Any]:
+    message = dict(message)
+    if isinstance(message.get("content"), str):
+        message["content"] = clean(message["content"])
+    if calls := message.get("tool_calls"):
+        message["tool_calls"] = [
+            call
+            | {"function": call["function"] | {"arguments": clean(call["function"]["arguments"])}}
+            for call in calls
+        ]
+    return message
 
 
 def _one_tool_call_each(chunk: ChatCompletionChunk) -> list[ChatCompletionChunk]:

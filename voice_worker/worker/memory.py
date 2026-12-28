@@ -77,7 +77,10 @@ async def visitor_elder(
         store.fetch("elders", {"id": elder_id}, limit=1), can_be_a_name(settings, name)
     )
     if not fits:
-        name = ""  # Then Purti asks for it.
+        # Then Purti asks for it. It may also have been saved before.
+        if known.rows and known.rows[0].get("full_name") == name:
+            await store.update("elders", {"id": elder_id}, {"full_name": ""})
+        name = ""
     if known.rows:
         if name:
             await store.update("elders", {"id": elder_id}, {"full_name": name})
@@ -277,6 +280,31 @@ class _OwnName(BaseModel):
     elders_own_name: str
 
 
+async def keep_out_what_is_no_name(call: Call, settings: Settings, text: str) -> bool:
+    """Look at the name in what the elder has just said, before it is part of the conversation.
+
+    Returns whether something was taken out.
+    """
+    asked = next((li["text"] for li in reversed(call.transcript) if li["role"] == "agent"), "")
+    messages = [
+        {"role": "system", "content": _OWN_NAME},
+        {"role": "user", "content": f"agent: {asked}\nelder: {text}"},
+    ]
+    try:
+        found = await chat_json(settings, messages, _OwnName)
+    except Exception as error:
+        logger.warning("Could not look for a name: %s", type(error).__name__)
+        return False
+    name = found.elders_own_name.strip()
+    if not name:
+        return False
+    if await can_be_a_name(settings, name):
+        call.gave_no_name = False
+        return False
+    call.refuse_name(name, text)
+    return True
+
+
 async def learn_name(call: Call, settings: Settings) -> None:
     """The agent often says that it will remember a name, but does not do it, and says it again."""
     said = [line["text"] for line in call.transcript if line["role"] == "elder"]
@@ -291,7 +319,11 @@ async def learn_name(call: Call, settings: Settings) -> None:
         logger.warning("Could not look for a name: %s", type(error).__name__)
         return
     name = as_name(found.elders_own_name)
-    if not name or not was_said(name, said) or await doubt_about_name(settings, name):
+    if not name or not was_said(name, said):
+        return
+    if doubt := await doubt_about_name(settings, name):
+        if doubt != "garbled":
+            call.refuse_name(name)
         return
     if call.elder_id and not call.name and not call.forget:
         call.name = name

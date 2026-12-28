@@ -156,6 +156,16 @@ async def test_only_words_or_long_speech_interrupt_purti(interrupted):
     assert did == ["ignore", "begin", "begin"]
 
 
+async def test_only_words_interrupt_purti_when_it_hears_itself(interrupted):
+    start, did = interrupted.start, interrupted.did
+    start.needs_words = True
+    await send(start, BotStartedSpeakingFrame(), STARTS)
+    await asyncio.sleep(0.06)
+    assert did == []
+    await send(start, STOPS, says("Stop"))
+    assert did == ["begin"]
+
+
 async def test_speech_starts_a_turn_at_once_while_purti_is_quiet(interrupted):
     await send(interrupted.start, STARTS)
     assert interrupted.did == ["begin"]

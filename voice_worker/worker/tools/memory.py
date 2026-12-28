@@ -33,7 +33,11 @@ def memory_tools(call: Call, settings: Settings) -> list[Tool]:
             return ""  # Heard the same way twice, so it is only an unusual name.
         doubt = await doubt_about_name(settings, name)
         if doubt == "no name":
-            return "That is not a name. Go on helping them, and do not ask for their name."
+            call.refuse_name(name)
+            return (
+                "That is not a name. Do not say it, and do not say that you will call them that. "
+                "Go on helping them, and do not ask for their name."
+            )
         if not doubt:
             return ""
         call.name_in_doubt = name

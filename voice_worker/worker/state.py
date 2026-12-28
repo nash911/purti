@@ -6,7 +6,7 @@ import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
-from difflib import SequenceMatcher
+from difflib import SequenceMatcher, get_close_matches
 from typing import Any
 from unicodedata import digit, name
 
@@ -19,6 +19,11 @@ from .panel import Panels
 # When both people are in one room, each phone picks up what Purti says on the other.
 _ECHO_SECONDS = 15
 _ECHO_WORDS = 4
+_OWN_ECHO_WORDS, _LOUD_ECHO_WORDS = 3, 4
+_SOUNDS_THE_SAME = 0.6
+_MOST_OF_IT = 0.8
+_NO_NAME = "[removed]"
+_LONGEST_NAME = 5  # Words.
 _LINES_TO_ANSWER_IN = 6
 _LOOKS_LIKE = 0.5  # "Mandya" and "Maddur" do, "Mumbai" and "male" do not.
 _NEARLY_THE_SAME = 0.8  # Such as "Delhi" and "Dehi".
@@ -44,6 +49,10 @@ class Call:
     delete_recordings: Callable[[], Awaitable[None]] | None = None
     name: str = ""  # What to call the elder, once it is known.
     name_in_doubt: str = ""  # Probably misheard, so they were asked to say it again.
+    gave_no_name: bool = False  # What they last gave as their name is not one.
+    names_refused: int = 0
+    # The words around each refused name, and what is kept of them.
+    _refused: list[tuple[re.Pattern, str]] = field(default_factory=list)
     opening: str = ""  # What they heard when the line opened, before the pipeline was ready.
     known: str = ""  # What Purti remembered about them when the call began.
     # All the words of the notices they shared, the latest first.
@@ -88,8 +97,47 @@ class Call:
     follow: Callable[[Language], Awaitable[None]] | None = (
         None  # Switches the language being listened for.
     )
+    # Words that were heard but not taken as the caller's, to notice when they are repeated.
+    passed_over: list[str] = field(default_factory=list)
     _said: list[tuple[float, str]] = field(default_factory=list)
     _saves: set[asyncio.Task] = field(default_factory=set)
+
+    def refuse_name(self, name: str, text: str = "") -> None:
+        """Take what is not a name out of the conversation: out of `text`, or what was said so far.
+
+        Only where it was given as a name, since "Test" is also a word in "blood test".
+        """
+        self.gave_no_name = True
+        self.names_refused += 1
+        said = [text] if text else [li["text"] for li in self.transcript if li["role"] != "agent"]
+        for line in said:
+            words = line.split()
+            # Speech recognition may split a name, or join it, so compare whole stretches.
+            spans = [
+                (first, last)
+                for first in range(len(words))
+                for last in range(first + 1, min(len(words), first + _LONGEST_NAME) + 1)
+            ]
+            alike = {span: _alike(name, "".join(words[slice(*span)])) for span in spans}
+            if not alike or max(alike.values()) < _SOUNDS_THE_SAME:
+                continue
+            first, last = max(alike, key=alike.get)
+            before = words[max(0, first - 2) : first]
+            # Alone, it only counts as the beginning of what was said.
+            start = "" if before else r"(?:^|(?<=[\"\']))"
+            around = r"\s+".join(re.escape(word) for word in words[max(0, first - 2) : last])
+            self._refused.append((re.compile(start + around), " ".join([*before, _NO_NAME])))
+        for entry in self.transcript:
+            entry["text"] = self.without_refused(entry["text"])
+        self.journal = [
+            who + colon + self.without_refused(text)
+            for who, colon, text in (line.partition(": ") for line in self.journal)
+        ]
+
+    def without_refused(self, text: str) -> str:
+        for around, kept in self._refused:
+            text = around.sub(lambda _, kept=kept: kept, text)
+        return text
 
     def heard(self, language: Language) -> None:
         self.language = language
@@ -267,6 +315,36 @@ class Call:
 
     async def finish_saving(self) -> None:
         await asyncio.gather(*self._saves, return_exceptions=True)
+
+
+def _alike(name: str, word: str) -> float:
+    one, two = (re.sub(r"\W", "", in_english_letters(text).lower()) for text in (name, word))
+    return SequenceMatcher(None, one, two, False).ratio()
+
+
+def without_own_echo(text: str, said: str, *, faint: bool, at_start: bool = False) -> str:
+    """Leave out Purti's own voice, which a loudspeaker sends back into the same microphone.
+
+    People also repeat what they hear, but close to the microphone and seldom many words at once.
+    `at_start` is for words that began just after Purti did: nobody can repeat it that quickly.
+    """
+    spoken = [in_english_letters(word).lower() for word in _words(said)]
+    pieces = text.split()
+    heard = [in_english_letters(word).lower().strip(".,?!।") for word in pieces]
+
+    def same(word: str) -> str:
+        close = get_close_matches(word, spoken, 1, _SOUNDS_THE_SAME)
+        return close[0] if close else ""
+
+    match = SequenceMatcher(None, [same(word) for word in heard], spoken, False)
+    run = match.find_longest_match()
+    if at_start and run.size == len(pieces):
+        return ""
+    if run.size < (_OWN_ECHO_WORDS if faint else _LOUD_ECHO_WORDS):
+        return text
+    if not faint and run.size < _MOST_OF_IT * len(pieces):
+        return text
+    return " ".join(pieces[: run.a] + pieces[run.a + run.size :])
 
 
 # Speech recognition may write the same Kannada or Hindi words in Latin letters, so echoes are

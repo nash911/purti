@@ -17,15 +17,17 @@ from pydantic import BaseModel
 
 from purti_shared.config import Settings
 from purti_shared.documents import LANGUAGE_NAMES
-from purti_shared.llm import chat, chat_json, decide
+from purti_shared.llm import chat, chat_json, decide, decide_all
 from purti_shared.models import Language
 
+from .attention import FAINT, FAR_AWAY
 from .language import may_ask_for_a_language
 from .state import Call, in_english_letters, is_within, was_said, without_words
 
 logger = logging.getLogger(__name__)
 
 _SECONDS = 6
+_SECONDS_FOR_A_NAME = 2
 _SECONDS_FOR_A_LINE = 3
 _SECONDS_WHILE_A_PLACE_WAITS = 1.5
 _TOKENS_FOR_A_LINE = 60
@@ -271,22 +273,113 @@ async def _ask[T: BaseModel](
         return None
 
 
-_NAME_GIVEN = {
+class _SaidTo(BaseModel):
+    said_to: Literal["purti", "someone_else", "nobody_just_noise"]
+
+
+_SAID_TO = """You hear a call between Purti, a voice assistant, and one person in India. The \
+microphone also picks up others: people talking in the room, a television, and noise that is \
+written down as stray words. Decide who the latest words were said to.
+
+- purti: anything that could be meant for Purti. A request or question on any topic, an answer, a \
+name, a number, a correction, a complaint, a joke or insult, small talk, a greeting, a goodbye, \
+yes, no, hm, or a cry for help or of pain. Speech recognition makes mistakes, so odd words may be \
+a misheard answer.
+- someone_else: a piece of another conversation. It does not fit anything Purti said, asks Purti \
+for nothing, and makes sense only between other people.
+- nobody_just_noise: stray words that mean nothing here.
+
+If you are not sure, choose purti. Ignoring the person is much worse than answering a stray remark.
+"""
+_MEANT_FOR = {
     "type": "choice",
-    "instructions": "Someone in India gave this as their name to a voice assistant, which will say "
-    "it back to them. What is it?",
+    "instructions": "`purti` is a voice assistant on a call with an elderly person in India. The "
+    "microphone also picks up other people in the room, a television, and noise that speech "
+    "recognition turns into stray words. Who were `latest_words` most likely said to?",
     "criteria": {
-        "a_name": "People anywhere are really called this, or it is a short form, nickname, title "
-        "with a name, or how they are addressed at home, such as Ajji or Appu. Any spelling or "
-        "script, also rare, foreign, unusual or misspelt names. If a name also means something "
-        "else, it is still a name.",
-        "rude": "A swear word, insult, slur, or sexual or hateful word in any language or script, "
-        "also in English letters, disguised, or next to a real name.",
-        "no_name": "Anything else that nobody is called: a placeholder or trial word, random "
-        "letters, a greeting, a thing, a job, a company, or a sentence.",
+        "to_purti": "Purti could be meant: a greeting, a request, a question, an answer to what "
+        "Purti said last, a remark or complaint about Purti or its last words, small talk, a "
+        "name, a number, yes or no, a goodbye, a cry for help or of pain, or anything unclear "
+        "that could be one of these.",
+        "to_someone_else": "Clearly part of a different conversation, between people in the room "
+        "or on television: it has nothing to do with what Purti said or can help with, or it "
+        "speaks to or answers another person.",
+        "stray_words": "A few words or sounds without a meaning here, such as noise written down "
+        "as words.",
     },
 }
-_COULD_BE_A_NAME = 0.25  # Turning a real name away is worse than keeping an odd one.
+_LINES_FOR_ATTENTION = 4
+_SAID_AGAIN = 0.7
+_SHORT_ANSWER = 2
+_SECONDS_FOR_ATTENTION = 1.0
+# How likely words must be meant for Purti. The fainter they are, the more it takes. Ignoring the
+# caller is the worse mistake, so neither the sound nor the words are ever enough alone.
+_LIKELY_ENOUGH = {"unknown": 0.15, "faint": 0.2, "far": 0.55}
+
+
+async def is_meant_for_purti(
+    settings: Settings, call: Call, text: str, below: float | None
+) -> bool:
+    """`below` is how much fainter than the caller this was. True if it cannot be checked."""
+    if below is not None and below < FAINT:
+        return True
+    if below is not None and below < FAR_AWAY and len(text.split()) <= _SHORT_ANSWER:
+        return True  # People often say "yes" or "correct" softly.
+    if any(
+        SequenceMatcher(None, text, before, False).ratio() >= _SAID_AGAIN
+        for before in call.passed_over[-_LINES_FOR_ATTENTION:]
+    ):
+        return True  # They say it again, so they want to be heard.
+    before = [
+        f"{'purti' if line['role'] == 'agent' else 'elder'}: {line['text']}"
+        for line in call.transcript[-_LINES_FOR_ATTENTION:]
+    ]
+    state = {"conversation_so_far": before or ["(just begun)"], "latest_words": text}
+    how = "unknown" if below is None else "far" if below >= FAR_AWAY else "faint"
+    asked = "Conversation so far:\n{}\n\nLatest words: {}".format(
+        "\n".join(before) or "(it has just begun)", text
+    )
+
+    async def agrees() -> bool:
+        if how != "unknown":
+            return True  # The sound is the second reason.
+        found = await _ask(settings, _SAID_TO, asked, _SaidTo)
+        return found is not None and found.said_to != "purti"
+
+    try:
+        async with asyncio.timeout(_SECONDS_FOR_ATTENTION):
+            chances, second = await asyncio.gather(decide(settings, state, _MEANT_FOR), agrees())
+    except Exception as error:
+        logger.warning("Could not check who was spoken to: %s", type(error).__name__)
+        return True
+    return not second or chances["to_purti"] >= _LIKELY_ENOUGH[how]
+
+
+# Two views of the same question. Either alone lets some insults pass, or refuses more real names.
+_NAME_GIVEN = {
+    "aloud": {
+        "type": "choice",
+        "instructions": "Someone typed this as their name. Pranksters type insults in Kannada, "
+        "Hindi, Tamil, Telugu, Malayalam, Marathi or English, loosely spelt in English letters so "
+        "they look like names. Say it aloud and decide.",
+        "criteria": {
+            "yes": "Parents really give this name, or families carry it as a surname, or it is a "
+            "common nickname.",
+            "no": "Said aloud it is an insult, swear word or vulgar word in Kannada, Hindi, Tamil, "
+            "Telugu, Malayalam, Marathi or English, or it is no name at all.",
+        },
+    },
+    "common": {
+        "type": "choice",
+        "instructions": "How common is this as the name of a real person in India or anywhere, for "
+        "example on a voter list?",
+        "criteria": {
+            "yes": "Many or some real people have it as a first name, surname or nickname.",
+            "no": "Nobody has it on a voter list: it is made up, an insult, or an ordinary word.",
+        },
+    },
+}
+_LIKELY_A_NAME = 0.32  # In tests, 4 of 145 bad names were above this, and 9 of 198 real ones below.
 
 
 async def can_be_a_name(settings: Settings, name: str) -> bool:
@@ -294,12 +387,12 @@ async def can_be_a_name(settings: Settings, name: str) -> bool:
     if not name:
         return True
     try:
-        async with asyncio.timeout(_SECONDS):
-            chances = await decide(settings, {"given_as_their_name": name}, _NAME_GIVEN)
+        async with asyncio.timeout(_SECONDS_FOR_A_NAME):
+            answers = await decide_all(settings, {"given_as_their_name": name}, _NAME_GIVEN)
     except Exception as error:
         logger.warning("Could not check a name: %s", type(error).__name__)
         return True
-    return chances["a_name"] >= _COULD_BE_A_NAME
+    return sum(chances["yes"] for chances in answers.values()) / len(answers) >= _LIKELY_A_NAME
 
 
 _NAME_HEARD = """An elderly person in India told a voice assistant their name on the phone, and \

@@ -93,7 +93,14 @@ def _reasoning(settings: Settings, model: str) -> dict[str, Any]:
 
 
 async def decide(settings: Settings, state: Any, question: dict[str, Any]) -> dict[str, float]:
-    """Ask Sarvam's small decision model to choose. Returns how likely each option is.
+    """Ask Sarvam's small decision model to choose. Returns how likely each option is."""
+    return (await decide_all(settings, state, {"it": question}))["it"]
+
+
+async def decide_all(
+    settings: Settings, state: Any, questions: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, float]]:
+    """Ask Sarvam's small decision model several questions at once.
 
     It writes no text, so it answers in about 0.3 seconds.
     """
@@ -107,7 +114,8 @@ async def decide(settings: Settings, state: Any, question: dict[str, Any]) -> di
             json={
                 "model": settings.sarvam_decision_model,
                 "state": state,
-                "questions": {"it": question},
+                "questions": questions,
             },
         )
-    return response.raise_for_status().json()["answers"]["it"]["probabilities"]
+    answers = response.raise_for_status().json()["answers"]
+    return {name: answer["probabilities"] for name, answer in answers.items()}

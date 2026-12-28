@@ -168,6 +168,8 @@ class TurnStart(BaseUserTurnStartStrategy):
 
     def __init__(self) -> None:
         super().__init__()
+        # On a call where Purti hears its own voice, sound alone must not stop it.
+        self.needs_words = False
         self._agent_is_speaking = False
         self._agent_started = self._agent_stopped = float("-inf")
         self._open = False
@@ -199,6 +201,8 @@ class TurnStart(BaseUserTurnStartStrategy):
         elif self._open:
             return
         elif isinstance(frame, VADUserStartedSpeakingFrame):
+            if self.needs_words and self._agent_has_the_floor(now):
+                return
             if not self._agent_has_the_floor(now) or now - self._agent_started < _JUST_STARTED:
                 await self.report_user_turn_started()
             elif self._long_sound is None:

@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
+from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import (
     InputAudioRawFrame,
     InterruptionFrame,
@@ -14,6 +15,8 @@ from pipecat.frames.frames import (
     LLMFullResponseStartFrame,
     LLMTextFrame,
     OutputAudioRawFrame,
+    ProposedUserStartedSpeakingFrame,
+    ProposedUserStoppedSpeakingFrame,
     TranscriptionFrame,
     TTSAudioRawFrame,
     TTSUpdateSettingsFrame,
@@ -25,7 +28,8 @@ from pipecat.transports.base_transport import BaseTransport
 
 from purti_shared.config import Settings
 from purti_shared.db import ResilientStore
-from worker import checks
+from worker import checks, memory
+from worker.attention import Attention, CallerVAD, CallerVoice
 from worker.browser_audio import BrowserSerializer
 from worker.language import OPENING, LanguageFollower, VoiceFollower
 from worker.link_codes import PhoneSerializer
@@ -41,7 +45,7 @@ from worker.pipeline import (
     build_tts,
 )
 from worker.recordings import Recorder
-from worker.state import Call
+from worker.state import Call, without_own_echo
 from worker.visitors import end_browser_calls, is_on_the_phone
 
 
@@ -430,16 +434,174 @@ async def test_first_words_reach_a_phone_and_fall_back_when_missing(ready_voice)
     assert '"media"' in sent[0]
 
 
-@pytest.mark.parametrize(("chance", "kept"), [(0.9, "Lakshmi"), (0.02, "")])
-async def test_only_names_are_kept_as_names(monkeypatch, chance, kept):
+def small_model(monkeypatch, *chances):
+    async def decide_all(*_):
+        if not chances:
+            raise TimeoutError
+        return {str(number): {"yes": chance} for number, chance in enumerate(chances)}
+
+    monkeypatch.setattr(checks, "decide_all", decide_all)
+
+
+async def test_only_names_are_taken_as_names(monkeypatch):
+    for chances, fits in (((0.9, 0.9), True), ((0.1, 0.2), False), ((0.2, 0.7), True), ((), True)):
+        small_model(monkeypatch, *chances)
+        assert await checks.can_be_a_name(Settings(), "Lakshmi") is fits
+
+
+async def test_a_refused_name_is_not_kept_even_if_it_was_saved_before(monkeypatch):
+    store, settings = ResilientStore(None), Settings()
+    small_model(monkeypatch, 0.9)
+    elder = await visitor_elder(store, settings, "session-1", "Sample")
+    small_model(monkeypatch, 0.02)
+    assert await visitor_elder(store, settings, "session-1", "Sample") == elder
+    assert (await store.fetch("elders", {"id": elder})).rows[0]["full_name"] == ""
+
+
+async def test_a_refused_name_never_enters_the_conversation(monkeypatch):
+    async def chat_json(*_):
+        return memory._OwnName(elders_own_name="Sample")
+
+    monkeypatch.setattr(memory, "chat_json", chat_json)
+    small_model(monkeypatch, 0.02)
+    call = Call("c", "s", "en-IN", ResilientStore(None), "e")
+    heard = "Hello, my name is Sample."
+    assert await memory.keep_out_what_is_no_name(call, Settings(), heard)
+    assert call.without_refused(heard) == "Hello, my name is [removed]"
+    assert call.without_refused(f'"{heard}"') == '"Hello, my name is [removed]"'
+    assert call.without_refused("They took a sample.") == "They took a sample."
+
+
+def test_a_refused_name_is_found_even_if_it_was_split_or_joined():
+    call = Call("c", "s", "en-IN", ResilientStore(None), "e")
+    for name, heard in (("Sampletext", "I am Sample Text."), ("Sample Text", "I am Sampletext.")):
+        call.refuse_name(name, heard)
+        assert call.without_refused(heard) == "I am [removed]"
+
+
+def test_a_name_refused_later_is_taken_out_of_what_was_said():
+    call = Call("c", "s", "kn-IN", ResilientStore(None), "e")
+    call.transcript = [
+        {"role": "elder", "text": "ಸ್ಯಾಂಪಲ್."},
+        {"role": "elder", "text": "A sample was taken."},
+    ]
+    call.journal = ["Elder: ಸ್ಯಾಂಪಲ್.", "[Purti used remember]"]
+    call.refuse_name("Sample")
+    assert call.transcript[0]["text"] == "[removed]"
+    assert call.journal == ["Elder: [removed]", "[Purti used remember]"]
+
+
+async def test_only_faint_or_first_words_are_judged_and_order_is_kept():
+    judged = []
+
+    async def judge(text, below, over_agent):
+        judged.append((text, None if below is None else round(below), over_agent))
+        await asyncio.sleep(0.05)
+        return "" if text == "television" else text
+
+    attention = Attention(CallerVoice())
+    attention.judge = judge
+    frames = []
+    for text, level in (("hello", 8000), ("television", 800), ("yes", 8000)):
+        frames += [
+            ProposedUserStartedSpeakingFrame(),
+            SleepFrame(sleep=0.6),  # The sound of the last phrase must not count.
+            *[sound(InputAudioRawFrame, 20, level) for _ in range(20)],
+            ProposedUserStoppedSpeakingFrame(),
+            spoken(text, "en-IN"),
+        ]
+    down, _ = await run_test(attention, frames_to_send=[*frames, SleepFrame(sleep=0.3)])
+    assert [f.text for f in down if isinstance(f, TranscriptionFrame)] == ["hello", "yes"]
+    assert judged == [("hello", None, None), ("television", 20, None), ("yes", 0, None)]
+
+
+async def test_a_phrase_is_measured_even_if_the_next_has_begun():
+    judged = []
+
+    async def judge(text, below, over_agent):
+        judged.append(below)
+        return text
+
+    voice = CallerVoice()
+    voice.learn(-12.0)
+    attention = Attention(voice)
+    attention.judge = judge
+    frames = [
+        ProposedUserStartedSpeakingFrame(),
+        *[sound(InputAudioRawFrame, 20, 500) for _ in range(20)],
+        ProposedUserStoppedSpeakingFrame(),
+        SleepFrame(sleep=0.05),
+        ProposedUserStartedSpeakingFrame(),
+        *[sound(InputAudioRawFrame, 20, 8000) for _ in range(20)],
+        spoken("a remark from the kitchen", "en-IN"),
+    ]
+    await run_test(attention, frames_to_send=[*frames, SleepFrame(sleep=0.1)])
+    assert judged[0] > 20
+
+
+async def test_listening_goes_on_when_judging_fails():
+    async def judge(*_):
+        raise ValueError
+
+    attention = Attention(CallerVoice())
+    attention.judge = judge
+    frames = [spoken("one", "en-IN"), spoken("two", "en-IN"), SleepFrame(sleep=0.1)]
+    down, _ = await run_test(attention, frames_to_send=frames)
+    assert [f.text for f in down if isinstance(f, TranscriptionFrame)] == ["one", "two"]
+
+
+def test_far_voices_are_not_speech_once_the_caller_is_known(monkeypatch):
+    monkeypatch.setattr("worker.attention.SileroVADAnalyzer.voice_confidence", lambda *_: 0.9)
+    voice = CallerVoice()
+    vad = CallerVAD(voice, VADParams())
+    vad.set_sample_rate(16000)
+    faint = sound(InputAudioRawFrame, 32, 500).audio
+    assert vad.voice_confidence(faint) == 0.9  # Perhaps this is the caller.
+    voice.learn(-10.0)
+    assert vad.voice_confidence(faint) == 0.0
+    assert vad.voice_confidence(sound(InputAudioRawFrame, 32, 8000).audio) == 0.9
+
+
+async def test_ignoring_someone_takes_two_reasons(monkeypatch):
+    chance, model = 0.05, "someone_else"
+
     async def decide(*_):
-        return {"a_name": chance, "rude": 0.0, "no_name": 1 - chance}
+        if chance is None:
+            raise TimeoutError
+        return {"to_purti": chance}
 
-    monkeypatch.setattr("worker.checks.decide", decide)
-    store = ResilientStore(None)
-    elder = await visitor_elder(store, Settings(), "session-1", "Lakshmi")
-    assert (await store.fetch("elders", {"id": elder})).rows[0]["full_name"] == kept
+    async def ask(_settings, _prompt, _text, answer):
+        return answer(said_to=model)
+
+    monkeypatch.setattr(checks, "decide", decide)
+    monkeypatch.setattr(checks, "_ask", ask)
+    call = Call("c", "s", "en-IN", ResilientStore(None))
+
+    async def meant(below):
+        return await checks.is_meant_for_purti(Settings(), call, "He scored again", below)
+
+    assert await meant(3.0)  # As loud as the caller.
+    assert not await meant(None)
+    assert not await meant(10.0)
+    assert await checks.is_meant_for_purti(Settings(), call, "Yes, correct", 10.0)
+    model = "purti"
+    assert await meant(None)
+    chance = 0.4
+    assert await meant(10.0)
+    assert not await meant(20.0)
+    chance = None
+    assert await meant(20.0)  # It could not be checked.
+    chance = 0.05
+    call.passed_over.append("He scored again.")
+    assert await meant(20.0)  # They repeat it, to be heard.
 
 
-async def test_a_name_is_kept_when_it_cannot_be_checked():
-    assert await checks.can_be_a_name(Settings(), "Lakshmi")
+def test_own_voice_is_left_out_but_answers_are_not():
+    said = "ನಮಸ್ಕಾರ Mahadev ಅವರೇ! ನಾನು ಪೂರ್ತಿ. ನಿಮಗೆ ಏನು ಸಹಾಯ ಬೇಕು?"
+    assert without_own_echo("ನಮಸ್ಕಾರ ಮಹಾದೇವ ಅವರೇ.", said, faint=True) == ""
+    assert without_own_echo("ಹೌದು ನಮಸ್ಕಾರ ಮಹಾದೇವ ಅವರೇ.", said, faint=True) == "ಹೌದು"
+    asked = "Shall I book the doctor for nine tomorrow morning?"
+    for answer in ("Yes, nine", "Yes please, book the doctor for ten", "tomorrow morning"):
+        assert without_own_echo(answer, asked, faint=False) == answer
+    assert without_own_echo("Sorry.", "Sorry, I missed that.", faint=False, at_start=True) == ""
+    assert without_own_echo("No.", "Sorry, I missed that.", faint=False, at_start=True) == "No."

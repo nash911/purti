@@ -1,17 +1,19 @@
 """The voice pipeline shared by every channel: transport -> STT -> LLM -> TTS -> transport."""
 
+import time
+from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
-from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
     Frame,
     TTSAudioRawFrame,
+    TTSTextFrame,
 )
 from pipecat.observers.user_bot_latency_observer import UserBotLatencyObserver
 from pipecat.pipeline.pipeline import Pipeline
@@ -26,12 +28,14 @@ from pipecat.services.sarvam.stt import SarvamRealtimeSTTService
 from pipecat.services.sarvam.tts import SarvamTTSService
 from pipecat.transcriptions.language import Language as SpeechLanguage
 from pipecat.transports.base_transport import BaseTransport
+from pipecat.turns.empty_user_turn import EmptyUserTurnConfig
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 
 from purti_shared.config import Settings
 from purti_shared.models import Language
 from purti_shared.sarvam_speech import speaker_for
 
+from .attention import Attention, CallerVAD, CallerVoice
 from .language import LanguageFollower, VoiceFollower
 from .numbers import speakable
 from .turns import TurnEnd, TurnStart
@@ -40,6 +44,13 @@ from .turns import TurnEnd, TurnStart
 # to be answered, so this only affects how soon the words are known.
 _PHRASE_SILENCE_MS = 300
 _LONGEST_SILENCE = 0.6
+_ECHO_SECONDS = 20  # A whole reply, since its text can come before its sound.
+_WORDS_KEPT = 200
+_GO_ON = (
+    "A sound cut you off, with no words for you in it, such as a noise or other people talking. In "
+    "one short sentence, finish what they have not heard yet. Do not greet, apologise, mention the "
+    "sound, or ask them to repeat anything."
+)
 
 
 @dataclass(frozen=True)
@@ -125,6 +136,12 @@ class SpeakingMonitor(FrameProcessor):
     def __init__(self) -> None:
         super().__init__()
         self.agent_is_speaking = False
+        self._words: deque[tuple[float, str]] = deque(maxlen=_WORDS_KEPT)
+
+    def said_lately(self) -> str:
+        """What Purti has just said here, or is saying now. Its transcript comes too late."""
+        since = time.monotonic() - _ECHO_SECONDS
+        return " ".join(text for at, text in self._words if at >= since)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
@@ -132,6 +149,8 @@ class SpeakingMonitor(FrameProcessor):
             self.agent_is_speaking = True
         elif isinstance(frame, BotStoppedSpeakingFrame):
             self.agent_is_speaking = False
+        elif isinstance(frame, TTSTextFrame):
+            self._words.append((time.monotonic(), frame.text))
         await self.push_frame(frame, direction)
 
 
@@ -140,10 +159,12 @@ class CallPipeline:
     worker: PipelineWorker
     aggregators: LLMContextAggregatorPair
     language: LanguageFollower
+    attention: Attention
     voice: VoiceFollower
     speaking: SpeakingMonitor
     latency: UserBotLatencyObserver
     turn_end: TurnEnd
+    turn_start: TurnStart
 
 
 def build_pipeline(
@@ -156,23 +177,34 @@ def build_pipeline(
     tools: ToolsSchema | None = None,
     pauses: Pauses | None = None,
     recorder: FrameProcessor | None = None,
+    in_a_home: bool = False,
 ) -> CallPipeline:
-    """Assemble one call's pipeline."""
+    """Assemble one call's pipeline.
+
+    `in_a_home` there is more noise, so Purti goes on after one instead of asking what was said.
+    """
+    after_noise = (
+        EmptyUserTurnConfig(interrupted_prompt=_GO_ON) if in_a_home else EmptyUserTurnConfig()
+    )
     pauses = pauses or Pauses(
         settings.finished_pause_ms / 1000, settings.unfinished_pause_ms / 1000
     )
     turn_end = TurnEnd(
         LocalSmartTurnAnalyzerV3(), finished=pauses.finished, unfinished=pauses.unfinished
     )
+    turn_start = TurnStart()
+    caller = CallerVoice()
     aggregators = LLMContextAggregatorPair(
         LLMContext(tools=tools) if tools else LLMContext(),
         user_params=LLMUserAggregatorParams(
             # The default volume threshold is slow to notice quiet speakers.
-            vad_analyzer=SileroVADAnalyzer(params=VADParams(min_volume=0.4)),
-            user_turn_strategies=UserTurnStrategies(start=[TurnStart()], stop=[turn_end]),
+            vad_analyzer=CallerVAD(caller, VADParams(min_volume=0.4)),
+            user_turn_strategies=UserTurnStrategies(start=[turn_start], stop=[turn_end]),
+            empty_user_turn=after_noise,
         ),
     )
     follower = LanguageFollower(language)
+    attention = Attention(caller)
     voice = VoiceFollower(settings, language)
     speaking = SpeakingMonitor()
     latency = UserBotLatencyObserver()
@@ -181,6 +213,7 @@ def build_pipeline(
             transport.input(),
             build_stt(settings, audio, language),
             follower,
+            attention,
             aggregators.user(),
             llm,
             voice,
@@ -200,7 +233,9 @@ def build_pipeline(
         observers=[latency],
         enable_rtvi=False,
     )
-    return CallPipeline(worker, aggregators, follower, voice, speaking, latency, turn_end)
+    return CallPipeline(
+        worker, aggregators, follower, attention, voice, speaking, latency, turn_end, turn_start
+    )
 
 
 def _sarvam_key(settings: Settings) -> str:

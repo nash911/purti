@@ -29,10 +29,12 @@ from purti_shared.llm import chat
 from purti_shared.models import EventType, Language, Speaker
 
 from .agent import LiteLLMService
+from .attention import FAINT
 from .checks import (
     check_call,
     invented_detail,
     invented_news,
+    is_meant_for_purti,
     problem_with_words,
     spoken_language,
     unkept_promise,
@@ -49,11 +51,25 @@ from .language import (
     TIME_IS_UP,
     language_of,
 )
-from .memory import forget_call, learn_name, load_context, save_takeaways, write_greeting
+from .memory import (
+    forget_call,
+    keep_out_what_is_no_name,
+    learn_name,
+    load_context,
+    save_takeaways,
+    write_greeting,
+)
 from .outbound import Errand, OutboundCall, OutboundCalls
 from .panel import Relay
 from .pipeline import AudioFormat, CallPipeline, Pauses, build_pipeline
-from .state import Call, in_english_letters, secret_in, sends_money, without_secrets
+from .state import (
+    Call,
+    in_english_letters,
+    secret_in,
+    sends_money,
+    without_own_echo,
+    without_secrets,
+)
 from .tasks import update_tasks
 from .tools.cricket import cricket_tool
 from .tools.documents import explain_document_tool
@@ -77,6 +93,7 @@ OUTBOUND_PROMPT = (_PROMPTS / "outbound_prompt.md").read_text("utf-8")
 _INDIA = ZoneInfo("Asia/Kolkata")
 _QUIET_SECONDS = 0.5
 _STILL_UP_UNTIL = 4
+_TOO_SOON_TO_REPEAT = 1.5
 _TIMES_TO_REMIND = 2
 _TURNS_FOR_A_NAME = 2
 _PAPERS_AT_HAND = 2
@@ -87,6 +104,7 @@ _SILENT_SECONDS_AFTER_SPEAKING = 40  # They may be looking something up.
 _TIMES_TO_ASK_IF_THERE = 2
 # People answering a business call reply faster than an elder who is thinking.
 _THIRD_PARTY_PAUSES = Pauses(finished=0.6, unfinished=1.5)
+_NAME_CHECK_SECONDS = 1.5  # Only for the turn in which they give their name.
 _LANGUAGE_CHECK_SECONDS = 0.5  # Longer than the pause itself. If it is slow, do not wait.
 # After this many answers, an errand should be wrapping up.
 _MANY_ANSWERS = 8
@@ -160,6 +178,7 @@ async def run_elder_call(
                 lambda: reminder(call, outbound, "web_search" in toolbox),
                 has_time_to_think=lambda: call.reacting_to_news,
                 papers=lambda: papers_of(call),
+                clean=call.without_refused,
             ),
             ELDER,
             greet,
@@ -377,7 +396,7 @@ def _about_a_planned_call(call: Call) -> str:
 def _name_is_due(call: Call) -> bool:
     """Later on, they talk about something else, and being asked for a name only gets in the way."""
     turns = sum(line["role"] == "elder" for line in call.transcript)
-    return turns <= (_TURNS_FOR_A_NAME + 2 if call.name_in_doubt else _TURNS_FOR_A_NAME)
+    return turns <= _TURNS_FOR_A_NAME + (2 if call.name_in_doubt or call.names_refused else 0)
 
 
 # In the prompt this is not enough: the model explains bank transfers while someone is cheated.
@@ -458,9 +477,19 @@ def reminder(call: Call, outbound: OutboundCalls | None = None, can_search: bool
         "You do not know their name yet. If their latest words give it, use remember now, as kind "
         "name and with only the name in English letters, and then ask how you can help. "
         "Otherwise just help them, without asking for their name again. "
-        if call.elder_id and not call.name and not call.forget and _name_is_due(call)
+        if call.elder_id
+        and not call.name
+        and not call.forget
+        and _name_is_due(call)
+        and not call.gave_no_name
         else ""
     )
+    if call.gave_no_name and not call.name:
+        name = (
+            "What they gave as their name is not a name, so never call them that or say it. If "
+            "they ask what their name is, say that you do not have it yet, and ask for it. "
+            "If their latest words give another name, use remember now, as kind name. "
+        )
     # Someone who is still up means the evening that has just ended.
     last_night = (
         f'By "today" they may still mean {now_there - timedelta(days=1):%A, %d %B}. '
@@ -924,18 +953,40 @@ async def _converse(
         tools=toolbox.schema,
         pauses=pauses,
         recorder=recorder,
+        in_a_home=roles is ELDER,
     )
     worker = parts.worker
     parts.language.clean = call.without_echo
+
+    async def only_the_caller(text: str, below: float | None, over_agent: float | None) -> str:
+        if over_agent is not None:
+            said = f"{call.opening} {parts.speaking.said_lately()}"
+            faint = below is None or below >= FAINT
+            heard = text
+            text = without_own_echo(
+                heard, said, faint=faint, at_start=over_agent < _TOO_SOON_TO_REPEAT
+            )
+            if text != heard:
+                # Otherwise its own voice would make Purti stop and start again and again.
+                parts.turn_start.needs_words = True
+        if not text or await is_meant_for_purti(settings, call, text, below):
+            return text
+        call.passed_over.append(text)
+        logger.info("Call %s: passed over words that were not for Purti", call.id)
+        return ""
+
+    if roles is ELDER:
+        parts.attention.judge = only_the_caller
     said_one_moment = False
     language_check: asyncio.Task[None] | None = None
+    name_check: asyncio.Task[None] | None = None
     # From when the other person starts speaking until Purti has started to reply.
     their_turn = False
 
     async def record(event_type: EventType, speaker: Speaker, text: str | None, language) -> None:
         if not text or not text.strip():
             return
-        text = without_secrets(text)
+        text = call.without_refused(without_secrets(text))
         at = datetime.now(UTC).isoformat()
         call.transcript.append({"role": speaker, "text": text, "lang": language, "t": at})
         call.journal.append(f"{'Purti' if speaker == 'agent' else 'Elder'}: {text}")
@@ -998,8 +1049,14 @@ async def _converse(
             await worker.queue_frame(TTSSpeakFrame(phrases[call.language]))
 
     def on_words(text: str) -> None:
-        nonlocal language_check
+        nonlocal language_check, name_check
         call.hearing = text
+        if name_check:
+            name_check.cancel()
+            name_check = None
+        gives_name = roles is ELDER and call.elder_id and not call.name and not call.forget
+        if gives_name and (_name_is_due(call) or call.gave_no_name):
+            name_check = asyncio.create_task(check_name(text))
         if language_check:
             language_check.cancel()
             language_check = None
@@ -1014,12 +1071,18 @@ async def _converse(
             await parts.language.follow(language)
             await parts.turn_end.prepare_again()
 
-    async def language_is_known() -> None:
+    async def check_name(text: str) -> None:
+        if await keep_out_what_is_no_name(call, settings, text):
+            await parts.turn_end.prepare_again()
+
+    async def ready_to_reply() -> None:
+        if name_check:
+            await asyncio.wait({name_check}, timeout=_NAME_CHECK_SECONDS)
         if language_check:
             await asyncio.wait({language_check}, timeout=_LANGUAGE_CHECK_SECONDS)
 
     call.notify, call.say, call.quiet = notify, say, quiet
-    parts.turn_end.on_words, parts.turn_end.settled = on_words, language_is_known
+    parts.turn_end.on_words, parts.turn_end.settled = on_words, ready_to_reply
     if isinstance(llm, LiteLLMService):
         for name in toolbox.names:
             llm.register_function(name, run_tool)
@@ -1084,6 +1147,7 @@ async def _converse(
     async def on_connected(_transport, _client) -> None:
         if call.opening:
             call.spoke(call.opening)
+            parts.attention.agent_has_spoken()
             message = {"role": "assistant", "content": call.opening}
             await worker.queue_frame(LLMMessagesAppendFrame([message], run_llm=False))
             await record(roles.said, "agent", call.opening, call.language)
@@ -1107,8 +1171,9 @@ async def _converse(
         await runner.run()
         status = "completed"
     finally:
-        if language_check:
-            language_check.cancel()
+        for check in (language_check, name_check):
+            if check:
+                check.cancel()
         call.notify = call.say = call.quiet = None
         call.record("call_ended", "system", payload=line)
         await call.finish_saving()
