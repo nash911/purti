@@ -285,7 +285,8 @@ def test_the_page_can_show_and_delete_what_is_remembered(monkeypatch):
         names.append(profile.rows[0]["full_name"])
 
     monkeypatch.setattr("worker.calls.run_elder_call", talk)
-    client = TestClient(create_app(Settings(), ResilientStore(None)))
+    store = ResilientStore(None)
+    client = TestClient(create_app(Settings(), store))
     page = "/visitors/session-1"
     assert client.get(page).json() == {
         "name": "",
@@ -307,6 +308,8 @@ def test_the_page_can_show_and_delete_what_is_remembered(monkeypatch):
     }
     assert client.get("/visitors/session-2").json()["remembered"] is False
     assert client.delete(page).status_code == 204
+    [noted] = asyncio.run(store.fetch("forget_requests")).rows
+    assert noted["asked_by"] == "button"
     assert client.get(page).json() == {
         "name": "",
         "remembered": False,

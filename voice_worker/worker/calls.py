@@ -26,7 +26,7 @@ from purti_shared.stream_tokens import is_valid_stream_token
 from .browser_audio import BrowserSerializer
 from .language import SUPPORTED
 from .link_codes import Keypad, PhoneSerializer
-from .memory import forget_elder, visitor_elder, what_is_remembered
+from .memory import count_forgotten, forget_elder, visitor_elder, what_is_remembered
 from .outbound import OutboundCalls
 from .pipeline import BROWSER_AUDIO, PHONE_AUDIO
 from .recordings import Recorder, Recordings
@@ -57,7 +57,7 @@ _TALKING_ELSEWHERE = 4002
 async def visitor(request: Request, response: Response, session_id: str) -> dict[str, str | bool]:
     """What the page needs to know about a browser. Its random session id is the only key."""
     elder_id = visitor_of(request, session_id)
-    name, remembered = await what_is_remembered(request.app.state.store, elder_id)
+    name, remembered = await what_is_remembered(request.app.state.store, elder_id, session_id)
     # The last call may still be saving.
     talking = any(
         call.transcript and not call.forget for call in calls_of(request.app.state, elder_id)
@@ -84,7 +84,8 @@ async def forget_visitor(request: Request, session_id: str) -> None:
         call.papers.clear()
         call.facts.clear()
         call.paper_news = ""
-    await forget_elder(request.app.state.store, elder_id)
+    store: ResilientStore = request.app.state.store
+    await forget_elder(store, elder_id, session_id)
     recordings: Recordings | None = request.app.state.recordings
     if recordings:
         try:
@@ -92,6 +93,7 @@ async def forget_visitor(request: Request, session_id: str) -> None:
         except httpx.HTTPError as error:
             logger.warning("Could not delete recordings: %s", type(error).__name__)
             raise HTTPException(503, "Some recordings could not be deleted yet") from None
+    await count_forgotten(store, "button")
 
 
 @router.post("/visitors/{session_id}/link-code")

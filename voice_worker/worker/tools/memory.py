@@ -5,7 +5,7 @@ import asyncio
 from purti_shared.config import Settings
 
 from ..checks import doubt_about_name, sounds_alike
-from ..memory import as_name, forget_elder
+from ..memory import as_name, count_forgotten, forget_elder
 from ..state import Call
 from .registry import Result, Tool
 
@@ -88,7 +88,7 @@ def memory_tools(call: Call, settings: Settings) -> list[Tool]:
         }
 
     async def forget_everything() -> Result:
-        call.forget = True
+        asked_before, call.forget = call.forget, True
         call.name = ""
         call.transcript.clear()
         call.journal.clear()
@@ -97,7 +97,9 @@ def memory_tools(call: Call, settings: Settings) -> list[Tool]:
         call.paper_news = ""
         call.tasks = ""
         await call.finish_saving()
-        await forget_elder(store, call.elder_id)
+        await forget_elder(store, call.elder_id, call.session_id)
+        if not asked_before:
+            await count_forgotten(store, "voice")
         if call.delete_recordings:
             await call.delete_recordings()
         return {"forgotten": True, "advice": "Confirm it warmly, and stop using what you knew."}

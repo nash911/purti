@@ -429,8 +429,47 @@ async def test_forgetting_deletes_everything(call, settings, outbound):
     assert await rows(call, "documents") == []
     assert "private" not in json.dumps(await rows(call, "call_events"))
     assert await load_context(call) == ""
+    await toolbox.execute("forget_everything", {})  # Asking twice is still one request.
+    [noted] = await rows(call, "forget_requests")
+    assert set(noted) == {"id", "asked_by", "created_at"} and noted["asked_by"] == "voice"
     say(call, "elder", "Something new")
     await save_takeaways(call, settings, "")  # Would fail loudly if it called the model.
+
+
+async def test_nothing_that_says_who_called_is_left_after_forgetting(settings):
+    store = ResilientStore(None)
+    elder = await visitor_elder(store, settings, "session-one", "Test Person")
+    other = await visitor_elder(store, settings, "session-two", "Someone Else")
+    await store.update("elders", {"id": elder}, {"phone_e164": "test-number"})
+    when = {"started_at": "2026-01-01T10:00:00+00:00", "languages_used": ["kn-IN"]}
+    call = when | {"session_id": "session-one", "external_attempt_id": "test-sid"}
+    told = {"transcript": [{"role": "elder", "text": "private"}], "summary": "private"}
+    mine = [
+        {"elder_id": elder, "caller_number": "test-number"} | told,
+        {"elder_id": elder, "outbound_target_label": "Test Clinic"},
+        {"elder_id": None, "callee_number": "test-number", "status": "active"},  # Not answered.
+    ]
+    for row in mine:
+        await store.insert("calls", call | row)
+    kept = await store.insert("calls", call | mine[0] | {"elder_id": other, "session_id": "two"})
+    await forget_elder(store, elder, "session-one")
+    left = (await store.fetch("calls")).rows
+    assert kept in left
+    for row in left:
+        if row != kept:
+            assert {key for key, value in row.items() if value} <= {"id", "status", *when}
+    assert not any(row.get("status") == "active" for row in left)
+    people = json.dumps((await store.fetch("elders", {"id": elder})).rows)
+    assert "test-number" not in people and "Test Person" not in people
+
+
+async def test_a_number_that_was_only_rung_can_be_forgotten(settings):
+    store = ResilientStore(None)
+    elder = await visitor_elder(store, settings, "session-one")
+    await store.insert("calls", {"session_id": "session-one", "callee_number": "test-number"})
+    assert await what_is_remembered(store, elder, "session-one") == ("", True)
+    await forget_elder(store, elder, "session-one")
+    assert await what_is_remembered(store, elder, "session-one") == ("", False)
 
 
 SERIOUS = {"joke_or_impossible": False}
@@ -534,12 +573,12 @@ async def test_each_visitor_starts_empty_and_keeps_their_own_memories(settings):
     first = await visitor_elder(store, settings, "session-one")
     second = await visitor_elder(store, settings, "session-two", "Test Person")
     assert len({first, second, demo}) == 3
-    assert await what_is_remembered(store, first) == ("", False)
-    assert await what_is_remembered(store, second) == ("Test Person", True)
+    assert await what_is_remembered(store, first, "session-one") == ("", False)
+    assert await what_is_remembered(store, second, "session-two") == ("Test Person", True)
     assert await visitor_elder(store, settings, "session-two") == second
-    assert await what_is_remembered(store, second) == ("Test Person", True)
-    await forget_elder(store, second)
-    assert await what_is_remembered(store, second) == ("", False)
+    assert await what_is_remembered(store, second, "session-two") == ("Test Person", True)
+    await forget_elder(store, second, "session-two")
+    assert await what_is_remembered(store, second, "session-two") == ("", False)
 
 
 async def test_a_greeting_never_invents_an_earlier_call(settings, monkeypatch):

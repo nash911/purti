@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel
 
 from purti_shared.config import Settings
-from purti_shared.db import ResilientStore
+from purti_shared.db import ResilientStore, Row
 from purti_shared.documents import LANGUAGE_NAMES
 from purti_shared.llm import chat, chat_json
 from purti_shared.models import Language
@@ -24,6 +24,22 @@ logger = logging.getLogger(__name__)
 GREETING_SECONDS = 2.5
 _INDIA = ZoneInfo("Asia/Kolkata")
 
+
+# What is left in a call's row once its caller has been forgotten. The provider's ids are
+# removed too, because the number can be looked up with them.
+_NOTHING_KEPT = {
+    "elder_id": None,
+    "session_id": None,
+    "caller_number": None,
+    "callee_number": None,
+    "external_attempt_id": None,
+    "external_interaction_id": None,
+    "outbound_target_label": None,
+    "outbound_display_number": None,
+    "transcript": [],
+    "summary": None,
+    "tasks_completed": [],
+}
 
 _WORDS_IN_A_NAME = 5
 # The model often writes "Name is Asha", or repeats the elder's whole sentence.
@@ -65,35 +81,59 @@ async def visitor_elder(
     return elder_id
 
 
-async def what_is_remembered(store: ResilientStore, elder_id: str) -> tuple[str, bool]:
+async def _unanswered(store: ResilientStore, session_id: str) -> list[Row]:
+    """Calls a page asked for that nobody picked up. They have a number, but no elder yet."""
+    found = await store.fetch("calls", {"session_id": session_id})
+    return [row for row in found.rows if not row.get("elder_id")]
+
+
+async def what_is_remembered(
+    store: ResilientStore, elder_id: str, session_id: str
+) -> tuple[str, bool]:
     """The elder's name, and whether anything at all is saved about them."""
     elder = {"elder_id": elder_id}
-    profile, notes, calls, notices = await asyncio.gather(
+    profile, notes, calls, notices, unanswered = await asyncio.gather(
         store.fetch("elders", {"id": elder_id}, limit=1),
         store.fetch("memory_notes", elder, limit=1),
         store.fetch("calls", elder, order_by="started_at", desc=True, limit=20),
         store.fetch("documents", elder, limit=1),
+        _unanswered(store, session_id),
     )
     name = profile.rows[0].get("full_name") or "" if profile.rows else ""
-    talked = any(row.get("transcript") or row.get("summary") for row in calls.rows)
+    telling = [column for column in _NOTHING_KEPT if column not in ("elder_id", "session_id")]
+    talked = any(row.get(column) for row in calls.rows + unanswered for column in telling)
     return name, bool(name or notes.rows or talked or notices.rows)
 
 
-async def forget_elder(store: ResilientStore, elder_id: str) -> None:
+async def forget_call(store: ResilientStore, call_id: str) -> None:
+    """Keep only when a call was and in which languages, and not whose it was."""
+    for table in ("call_events", "tool_calls", "emergency_flags"):
+        await store.delete(table, {"call_id": call_id})
+    await store.update("calls", {"id": call_id}, dict(_NOTHING_KEPT))
+
+
+async def forget_elder(store: ResilientStore, elder_id: str, session_id: str) -> None:
     """Delete everything saved about someone."""
     elder = {"elder_id": elder_id}
-    calls = await store.fetch("calls", elder)
-    for row in calls.rows:
-        for table in ("call_events", "tool_calls", "emergency_flags"):
-            await store.delete(table, {"call_id": row["id"]})
-    await store.update("calls", elder, {"transcript": [], "summary": None, "tasks_completed": []})
+    unanswered = await _unanswered(store, session_id)
+    for row in (await store.fetch("calls", elder)).rows + unanswered:
+        await forget_call(store, row["id"])
+    for row in unanswered:
+        if row.get("status") == "active":  # Without its id, Twilio can no longer update it.
+            await store.update("calls", {"id": row["id"]}, {"status": "no_answer"})
     for table in ("memory_notes", "documents", "family_contacts"):
         await store.delete(table, elder)
     await store.update(
         "elders",
         {"id": elder_id},
-        {"full_name": "", "city": None, "medications": [], "notes": None},
+        {"full_name": "", "phone_e164": None, "city": None, "medications": [], "notes": None},
     )
+
+
+async def count_forgotten(store: ResilientStore, asked_by: Literal["button", "voice"]) -> None:
+    """Note that somebody asked to be forgotten, but not who."""
+    now = datetime.now(UTC).isoformat()
+    await store.insert("forget_requests", {"asked_by": asked_by, "created_at": now})
 
 
 _FROM_EARLIER_CALLS = ("Remembered: ", "Call on ", "Notice explained ")

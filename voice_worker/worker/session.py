@@ -41,7 +41,7 @@ from .language import (
     TIME_IS_UP,
     language_of,
 )
-from .memory import load_context, save_takeaways, write_greeting
+from .memory import forget_call, load_context, save_takeaways, write_greeting
 from .outbound import Errand, OutboundCall, OutboundCalls
 from .panel import Relay
 from .pipeline import AudioFormat, CallPipeline, Pauses, build_pipeline
@@ -1013,3 +1013,5 @@ async def _converse(
                 "languages_used": call.languages_used,
             },
         )
+        if forget:  # The call went on after they asked.
+            await forget_call(call.store, call.id)

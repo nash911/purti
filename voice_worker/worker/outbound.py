@@ -403,12 +403,12 @@ class OutboundCalls:
                 "calls",
                 {
                     "id": outbound.id,
-                    "session_id": parent.session_id,
-                    "elder_id": parent.elder_id,
+                    "session_id": None if parent.forget else parent.session_id,
+                    "elder_id": None if parent.forget else parent.elder_id,
                     "channel": "outbound_third_party",
                     "direction": "outbound",
                     "parent_call_id": parent.id,
-                    "outbound_target_label": errand.who,
+                    "outbound_target_label": None if parent.forget else errand.who,
                     "started_at": datetime.now(UTC).isoformat(),
                 },
             )

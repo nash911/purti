@@ -142,6 +142,13 @@ create table if not exists tool_calls (
 );
 create index if not exists idx_tool_calls_call on tool_calls(call_id, created_at);
 
+-- How often people ask to be forgotten. Never add who asked.
+create table if not exists forget_requests (
+  id uuid primary key default gen_random_uuid(),
+  asked_by text not null check (asked_by in ('button','voice')),
+  created_at timestamptz not null default now()
+);
+
 -- ---------- Security, realtime and permissions ----------
 
 alter table elders enable row level security;
@@ -152,6 +159,7 @@ alter table call_events enable row level security;
 alter table emergency_flags enable row level security;
 alter table documents enable row level security;
 alter table tool_calls enable row level security;
+alter table forget_requests enable row level security;
 -- No policies for anon/authenticated: only the service role (backend) can access.
 
 -- Expose call_events to Supabase Realtime for server-side listeners. Safe to run twice.
