@@ -52,8 +52,12 @@ class Call {
       this.socket.onclose = () => reject(new Error("connection failed"));
     });
     this.socket.send(JSON.stringify({ name }));
-    this.socket.onclose = ({ code }) =>
-      endCall(code === 1013 ? "All lines are busy. Please try again in a few minutes." : "Call ended.");
+    this.socket.onclose = ({ code }) => {
+      const reason = code === 1013 ? "All lines are busy. Please try again in a few minutes." : "Call ended.";
+      // Purti can hang up too, so let its goodbye play to the end.
+      const left = Math.max(0, (this.playAt ?? 0) - this.audio.currentTime);
+      setTimeout(() => this.audio.state !== "closed" && endCall(reason), left * 1000);
+    };
 
     this.encoder = new AudioWorkletNode(this.audio, "microphone", { numberOfOutputs: 0 });
     this.encoder.port.onmessage = ({ data }) => {

@@ -61,6 +61,11 @@ ARE_YOU_THERE: dict[Language, str] = {
     "hi-IN": "हैलो, क्या आपको मेरी आवाज़ आ रही है?",
     "en-IN": "Hello, can you hear me?",
 }
+GOODBYE: dict[Language, str] = {
+    "kn-IN": "ಸರಿ, ಮತ್ತೆ ಮಾತಾಡೋಣ. ನಮಸ್ಕಾರ!",
+    "hi-IN": "ठीक है, फिर बात करेंगे। नमस्ते!",
+    "en-IN": "Alright, we will talk again. Goodbye!",
+}
 PHONE_IS_LINKED: dict[Language, str] = {
     "kn-IN": "ಸರಿ, ಈ ಕರೆ ಈಗ ವೆಬ್ ಪುಟದಲ್ಲಿ ಕಾಣಿಸುತ್ತದೆ.",
     "hi-IN": "ठीक है, अब यह कॉल वेब पेज पर दिखेगी।",
@@ -91,7 +96,10 @@ _LANGUAGE_NAME = re.compile(
 )
 _SPEAKING = re.compile(
     r"speak|talk|tell|say|reply|answer|maat|hel|baat|bol|bata"
-    r"|ಮಾತ|ಹೇಳ|ಸ್ಪೀಕ್|ಟಾಕ್|ಟೆಲ್|बात|बोल|बता|स्पीक|टॉक|टेल",
+    r"|ಮಾತ|ಹೇಳ|ಸ್ಪೀಕ್|ಟಾಕ್|ಟೆಲ್|बात|बोल|बता|स्पीक|टॉक|टेल|मात"
+    # Not knowing a language is a wish for another one.
+    r"|know|understand|gott|barat|bart|baral|samajh|aata|aati|nahi"
+    r"|ಗೊತ್ತ|ಬರತ್ತ|ಬರುತ್ತ|ಬರಲ್ಲ|ಬರೋ|ಅರ್ಥ|ಸಮಜ್|ಆತಾ|ಆತೀ|ನಹೀ|समझ|आता|आती|नहीं|गोत्त|बर",
     re.I,
 )
 # Replies in Kannada or Hindi can start with English words such as "Local Tours company".
@@ -141,7 +149,7 @@ class LanguageFollower(FrameProcessor):
 
 
 def may_ask_for_a_language(text: str) -> bool:
-    """Whether someone names a language and speaking, as in "talk to me in Hindi"."""
+    """Whether someone names a language and speaking or knowing it: "talk to me in Hindi"."""
     return bool(_LANGUAGE_NAME.search(text) and _SPEAKING.search(text))
 
 

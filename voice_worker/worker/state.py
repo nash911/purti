@@ -24,6 +24,9 @@ _NEARLY_THE_SAME = 0.8  # Such as "Delhi" and "Dehi".
 _MOST = 0.6  # Of the words in a quotation, since the model may not copy it exactly.
 
 
+_GIVES_A_NAME = re.compile(r"\bnames?\b|\bcalled\b|hesar|\bnaam\b|ಹೆಸರ|ನೇಮ್|नाम|नेम", re.I)
+
+
 @dataclass
 class Call:
     id: str
@@ -36,7 +39,14 @@ class Call:
     delete_recordings: Callable[[], Awaitable[None]] | None = None
     name: str = ""  # What to call the elder, once it is known.
     known: str = ""  # What Purti remembered about them when the call began.
-    # How often the agent was asked to look again at a place, after which words of the elder.
+    # All the words of the notices they shared, the latest first.
+    papers: list[str] = field(default_factory=list)
+    papers_arriving: int = 0  # Shared on the page, and still being read.
+    paper_news: str = ""  # About a notice that Purti has not told them about yet.
+    paper_news_given: bool = False  # Whether the reply under way was asked to tell them.
+    facts: list[str] = field(default_factory=list)  # What tools found out on this call.
+    danger_flagged: bool = False
+    # How often the agent was asked to look again at something, after which words of the elder.
     doubted: Counter[tuple[str, float]] = field(default_factory=Counter)
     # The last language other than English they spoke. Letters are often read out in English.
     indian_language: Language | None = None
@@ -58,7 +68,6 @@ class Call:
     by_phone: bool = False
     family_alerted: bool = False
     other_line: "Call | None" = None  # The call that runs alongside this one.
-    nudged_at: float = -1.0  # `last_heard` when Purti was last reminded of a promise.
     # What they have just said, before it is certain that they have finished.
     hearing: str = ""
     news_came: bool = False  # Whether Purti is reacting to news, and not to the other person.
@@ -116,10 +125,26 @@ class Call:
     def has_come_up(self, name: str) -> bool:
         """Whether a name is in this conversation or in what Purti remembers, in any script."""
         # Kannada and Hindi add endings to a name, as in "Maddurinalli".
-        said = [self.known, self.hearing, *(line["text"] for line in self.transcript)]
+        spoken = (line["text"] for line in self.transcript)
+        said = [self.known, *self.papers, self.hearing, *spoken]
         heard = [_loosely(word) for word in _words(" ".join(said))]
         parts = [_loosely(word) for word in re.findall(r"\w+", name)]
         return any(len(part) > 1 and any(w.startswith(part) for w in heard) for part in parts)
+
+    def is_a_name(self, place: str) -> bool:
+        """Whether the elder has only given this word as a person's name, so far."""
+        words = [_loosely(word) for word in re.findall(r"\w{3,}", place)][:1]
+        if not words or not words[0]:
+            return False
+        spoken = [line["text"] for line in self.transcript if line["role"] != "agent"]
+        lines = [
+            text
+            for text in [*spoken, self.hearing]
+            if any(_loosely(word).startswith(words[0]) for word in _words(text))
+        ]
+        if lines:
+            return all(_GIVES_A_NAME.search(text) for text in lines)
+        return words[0] in [_loosely(word) for word in _words(self.name)]
 
     def heard_like(self, name: str) -> str:
         """The word of the elder that a name was probably misread from, if one looks like it."""
@@ -231,6 +256,19 @@ def was_said(quote: str, said: list[str]) -> bool:
     # Very short words, such as "I am", are in almost everything people say.
     words = [word for word in words if len(_sounds(word)) > 1] or words
     return bool(words) and sum(word in heard for word in words) >= _MOST * len(words)
+
+
+def is_within(quote: str, text: str) -> bool:
+    """Whether every quoted word is part of the text. Indian languages join words together."""
+    joined = "".join(_sounds(word) for word in text.split())
+    words = [_sounds(word) for word in quote.replace(",", " ").split()]
+    return bool(words) and all(len(word) > 1 and word in joined for word in words)
+
+
+def without_words(text: str, common: str) -> list[str]:
+    """The words of a text that are not in a list, whatever script they are written in."""
+    skip = {_bare(word) for word in common.split()}
+    return [word for word in _words(text) if _bare(word) not in skip]
 
 
 # English spellings, as Kannada and Hindi write the same sounds.

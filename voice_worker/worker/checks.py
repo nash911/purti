@@ -8,8 +8,10 @@ or is slow, the conversation simply goes on without it.
 import asyncio
 import logging
 import re
+from datetime import datetime
 from difflib import SequenceMatcher
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel
 
@@ -19,7 +21,7 @@ from purti_shared.llm import chat, chat_json
 from purti_shared.models import Language
 
 from .language import may_ask_for_a_language
-from .state import Call, in_english_letters, was_said
+from .state import Call, in_english_letters, is_within, was_said, without_words
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +29,7 @@ _SECONDS = 6
 _SECONDS_FOR_A_LINE = 3
 _TOKENS_FOR_A_LINE = 60
 _WORDS_THAT_SHOW_A_LANGUAGE = 4
+_TELLING_WORDS = 2
 _HEARD_AS = (
     "Speech recognition wrote down what someone in India said to Purti on the phone. It was set to "
     "{language}, so it wrote every sound in {language} letters, even if they spoke another "
@@ -40,9 +43,22 @@ _SPOKEN = (
     "Examples:\nbeku, ide | Kannada\nchahiye, hai | Hindi\ncan, you, is | English"
 )
 _WISH = (
-    "They name a language. Do they ask Purti to talk to them in it from now on? Wanting a "
-    "newspaper, a film, a class, a teacher or a letter is something else. Reply with exactly one "
-    "word: Kannada, Hindi or English if they ask for it, otherwise No."
+    "They name a language. Do they ask Purti to talk to them in it from now on? Saying that they "
+    "do not know the language being used, or know only another one, is asking for that other one. "
+    "Wanting or being unable to read a newspaper, a film, a class, a teacher or a letter is "
+    "something else. Reply with exactly one word: Kannada, Hindi or English if they ask "
+    "for it, otherwise No."
+)
+_WHICH = (
+    "Which is it really, {before} or {after}? English nouns, thanks, laughter and sounds such as "
+    "oh or ha are used in every Indian language, so they show nothing. Go by the verbs and small "
+    "words. Reply with exactly one word: {before} or {after}. If only thanks, laughter or sounds "
+    "are left, reply {before}."
+)
+# Said in every language, so they do not show which one it is.
+_IN_EVERY_LANGUAGE = (
+    "ok okay thank thanks you very much so yes no all right alright bye hello hi oh ho ha haan "
+    "achha acha hmm um please sorry good"
 )
 _COMMON_IN_NAMES = set(
     "the of and hotel restaurant cafe bakery sweets shop store stores hospital clinic medical "
@@ -114,6 +130,16 @@ class Promise(BaseModel):
     what: str
     needs_elders_answer_first: bool
     already_started_or_done: bool
+    only_offers_to_look_something_up: bool
+
+
+class _Claim(BaseModel):
+    numbers_are: Literal[
+        "worked_out_from_what_is_known",
+        "common_knowledge_or_small_talk",
+        "a_detail_that_nobody_gave",
+    ]
+    what: str
 
 
 _PAGES = """Someone searched the web. For each numbered page, work out what it is really about.
@@ -151,13 +177,30 @@ reply before Purti hangs up. Telling what the elder must bring, pay or do is inf
 _PROMISE = """This is the end of a conversation between Purti, a voice assistant, and an elderly \
 person. Lines in brackets show what Purti really did. Look only at Purti's last line.
 - starts_something_now: true if Purti says there that it is doing something, or will do it now, \
-such as phoning, searching or checking. false if it only gives information, asks something, offers \
-something, or says goodbye.
+such as phoning, searching, checking or hanging up. false if it only gives information, asks \
+something, offers something, or says goodbye. Telling the elder to do something, such as calling \
+112, is not Purti doing it.
 - what: what it says it is doing, in a few words.
 - needs_elders_answer_first: true if Purti asks in that line whether to do it, or needs something \
 from the elder first.
 - already_started_or_done: true if the lines in brackets show that Purti has \
- started or done exactly that since the elder last spoke or asked for it."""
+started or done exactly that since the elder last spoke or asked for it.
+- only_offers_to_look_something_up: true if Purti asks whether it should search, check or look up \
+something that would help the elder now, instead of doing it. false if it asks whether to phone \
+someone, asks for a detail or a choice, or offers something new that the elder did not ask about."""
+
+_CLAIM = """Purti, a voice assistant, has just said the last line to an elderly person. These \
+numbers in it are in none of its sources: {numbers}. Decide what they are.
+- numbers_are:
+  - "worked_out_from_what_is_known": a sum, a rounded value or another way to say something in the \
+sources or in what was said, or a repetition of what the elder said.
+  - "common_knowledge_or_small_talk": true everywhere and always, a figure of speech, part of a \
+story, joke or recipe, or an emergency number.
+  - "a_detail_that_nobody_gave": a time, duration, distance, price, amount, date, count, score, \
+phone number or address that had to be looked up, but is not in the sources.
+- what: what Purti said about it, in English, in a few words."""
+_ANY_NUMBER = re.compile(r"\d+")
+_MOST_ON_FINGERS = 3  # "One", "two" and "three" are mostly not facts.
 
 
 async def _ask[T: BaseModel](
@@ -215,21 +258,45 @@ async def check_pages(
     return useful
 
 
+# How the agent knows a place. It labels its own guesses honestly, and the code then refuses them.
+PLACE_FROM = {
+    "type": "string",
+    "enum": [
+        "they_named_this_place",
+        "they_live_there",
+        "in_a_document_or_result",
+        "they_did_not_say_where",
+    ],
+    "description": "How you know this place. they_did_not_say_where also if the word you took it "
+    "from was a person's name.",
+}
+
+
+def _has_come_up(call: Call, place: str) -> bool:
+    other_names = [
+        name
+        for pair in CITY_NAMES.items()
+        for name in pair
+        if any(known in place.lower() for known in pair)
+    ]
+    return any(call.has_come_up(name) for name in [place, *other_names])
+
+
+def guessed_place(call: Call, place: str, source: str) -> str:
+    """The label alone is not enough: a name was taken for a town, and a clear town doubted."""
+    if call.is_a_name(place):
+        return f"Not looked up, because {place} is their name, not a place. Ask which town."
+    if source == "they_did_not_say_where" and not _has_come_up(call, place):
+        return "Not looked up, because they did not say where. Ask them in a few words which town."
+    return ""
+
+
 def misheard_place(call: Call, place: str) -> str:
     """Models sometimes turn a town they heard into a better known one that looks like it.
 
     A place that resembles nothing they heard is fine: they may know it from somewhere else.
     """
-    names = [
-        place,
-        *(
-            name
-            for pair in CITY_NAMES.items()
-            for name in pair
-            if any(known in place.lower() for known in pair)
-        ),
-    ]
-    if any(call.has_come_up(name) for name in names):
+    if _has_come_up(call, place):
         return ""
     word = next(filter(None, map(call.heard_like, re.findall(r"\w{4,}", place))), "")
     doubt = (place.lower(), call.last_heard)
@@ -273,12 +340,21 @@ async def spoken_language(settings: Settings, text: str, heard_as: Language) -> 
         if language := languages.get(wish.strip(" .")):
             return language
     # A few words such as "OK, thank you" do not show which language someone is using.
-    if len(text.split()) < _WORDS_THAT_SHOW_A_LANGUAGE:
+    telling = without_words(text, _IN_EVERY_LANGUAGE)
+    if len(text.split()) < _WORDS_THAT_SHOW_A_LANGUAGE or len(telling) < _TELLING_WORDS:
         return None
     answer = await _ask_for_a_line(settings, f"{about} {_SPOKEN}", text)
     evidence, _, name = answer.rpartition("|")
     # The model sometimes translates the sentence, and then names the language of its translation.
-    return languages.get(name.strip(" .")) if was_said(evidence, [text]) else None
+    language = languages.get(name.strip(" ."))
+    if language is None or not (was_said(evidence, [text]) or is_within(evidence, text)):
+        return None
+    if language == heard_as:
+        return language
+    # A wrong change also changes what is heard next, so it is hard to get out of. Be sure.
+    names = {"before": LANGUAGE_NAMES[heard_as], "after": LANGUAGE_NAMES[language]}
+    sure = await _ask_for_a_line(settings, f"{about} {_WHICH.format(**names)}", text)
+    return language if sure.strip(" .") == names["after"] else None
 
 
 async def _ask_for_a_line(settings: Settings, prompt: str, text: str) -> str:
@@ -309,10 +385,58 @@ async def check_call(settings: Settings, transcript: list[dict[str, str]]) -> Ca
 
 
 async def unkept_promise(settings: Settings, journal: list[str]) -> str:
-    """What Purti has just said it is doing, if it is not. Otherwise empty."""
+    """What Purti has just said it is doing or could do, if it is not. Otherwise empty."""
     found = await _ask(settings, _PROMISE, "\n".join(journal[-12:]), Promise)
-    if found is None or not found.starts_something_now:
+    if found is None:
         return ""
-    if found.needs_elders_answer_first or found.already_started_or_done:
+    # The label is easily taken in by an earlier use of the same tool, so see what happened.
+    did_something = tried = False
+    for line in reversed(journal):
+        if line.startswith("Elder:"):
+            break
+        tried = tried or line.startswith("[")
+        did_something = did_something or (line.startswith("[") and "which failed" not in line)
+    if did_something and found.already_started_or_done:
         return ""
-    return found.what.strip()
+    promises = found.starts_something_now and not found.needs_elders_answer_first
+    if promises or (found.only_offers_to_look_something_up and not tried):
+        return found.what.strip()
+    return ""
+
+
+def _numbers_in(text: str) -> list[str]:
+    # Both scripts have their own digits, and int() reads them all.
+    joined = re.sub(r"(?<=\d)[, ](?=\d{2,3})", "", text)
+    return [str(int(number)) for number in _ANY_NUMBER.findall(joined)]
+
+
+def numbers_without_source(said: str, sources: list[str]) -> list[str]:
+    """Numbers in a reply that are in nothing Purti was told, found out or remembers."""
+    text = "\n".join(sources)
+    known = {*_numbers_in(text), *(str(int(number)) for number in _ANY_NUMBER.findall(text))}
+    # People say 4 for 16:30, and 12 for 00:30.
+    known |= {str(int(number) - 12) for number in known if 13 <= int(number) <= 23}
+    known |= {"12"} if "0" in known else set()
+    digits = re.sub(r"\D", "", text)
+    return [
+        number
+        for number in _numbers_in(said)
+        if int(number) > _MOST_ON_FINGERS
+        and number not in known
+        and not (len(number) > 3 and number in digits)
+    ]
+
+
+async def invented_detail(settings: Settings, call: Call) -> str:
+    """What Purti has just stated without any source, if anything. Otherwise empty."""
+    said = call.transcript[-1]["text"]
+    talk = [line["text"] for line in call.transcript[:-1]]
+    now = f"{datetime.now(ZoneInfo('Asia/Kolkata')):%d %m %Y %H:%M}"
+    numbers = numbers_without_source(said, [call.known, *call.papers, *call.facts, *talk, now])
+    if not numbers:
+        return ""
+    text = "\n".join(["Sources:", now, *call.facts[-4:], "Conversation:", *call.journal[-12:]])
+    prompt = _CLAIM.format(numbers=", ".join(numbers))
+    found = await _ask(settings, prompt, text, _Claim)
+    wrong = found and found.numbers_are == "a_detail_that_nobody_gave"
+    return found.what.strip() if wrong else ""

@@ -24,6 +24,7 @@ def emergency_tool(call: Call, settings: Settings) -> Tool:
             "severity": severity,
             "evidence": evidence,
         }
+        call.danger_flagged = True
         await call.store.insert("emergency_flags", flag)
         call.record("emergency_flag", "agent", evidence, payload=flag | {"alert": alert})
         if alert:

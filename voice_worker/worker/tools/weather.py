@@ -9,7 +9,7 @@ import httpx
 
 from purti_shared.config import Settings
 
-from ..checks import CITY_NAMES, misheard_place
+from ..checks import CITY_NAMES, PLACE_FROM, guessed_place, misheard_place
 from ..state import Call
 from .registry import Result, Tool
 
@@ -42,8 +42,8 @@ _SKY = (
 
 
 def weather_tool(call: Call, settings: Settings) -> Tool:
-    async def weather_and_time(town: str, region: str) -> Result:
-        if problem := misheard_place(call, town):
+    async def weather_and_time(town: str, region: str, town_from: str) -> Result:
+        if problem := guessed_place(call, town, town_from) or misheard_place(call, town):
             return {"error": problem}
         town = _NEW_NAMES.get(town.strip().lower(), town.strip())
         async with httpx.AsyncClient(timeout=6) as client:
@@ -113,6 +113,7 @@ def weather_tool(call: Call, settings: Settings) -> Tool:
                 "type": "string",
                 "description": "Its state or country, in English. India if they did not say.",
             },
+            "town_from": PLACE_FROM,
         },
     )
 

@@ -13,7 +13,7 @@ from pydantic import SecretStr
 from purti_shared.config import Settings
 from purti_shared.db import ResilientStore
 from purti_shared.documents import Explanation
-from worker import session
+from worker import checks, session
 from worker.agent import LiteLLMService, _chunks, with_reminder
 from worker.checks import CallCheck, Fact, Page, _Pages, misheard_place
 from worker.language import STILL_CHECKING, TIME_IS_NEARLY_UP, TIME_IS_UP
@@ -612,7 +612,7 @@ def google(call, settings, monkeypatch):
     answers = []
 
     async def post(_self, url, **_):
-        return httpx.Response(200, json=answers.pop(0), request=httpx.Request("POST", url))
+        return httpx.Response(200, json=answers[-1], request=httpx.Request("POST", url))
 
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
     key = settings.model_copy(update={"google_maps_api_key": SecretStr("key")})
@@ -649,6 +649,9 @@ async def test_a_place_with_another_name_or_town_is_only_a_guess(google):
     assert (await google("find_place", {}, **other))["places"] == []
 
 
+WALK = {"travelMode": "WALK", "staticDuration": "150s", "distanceMeters": 200}
+
+
 async def test_directions_name_the_bus(google):
     ride = {
         "stopDetails": {"departureStop": {"name": "Here"}, "arrivalStop": {"name": "There"}},
@@ -658,18 +661,23 @@ async def test_directions_name_the_bus(google):
     }
     route = {
         "localizedValues": {"duration": {"text": "20 mins"}, "distance": {"text": "5 km"}},
-        "legs": [{"steps": [{"travelMode": "WALK"}, {"transitDetails": ride}]}],
+        "legs": [{"steps": [WALK, WALK, {"transitDetails": ride}]}],
     }
     trip = {"start": "Koramangala", "destination": "Mysuru", "travel_by": "bus_or_train"}
+    trip["start_from"] = "they_named_this_place"
+    found = await google("directions", {"routes": [route]}, **trip | {"travel_by": "compare_all"})
+    assert found["ways_to_go"]["car_or_taxi"]["takes"] == "20 mins"
     found = await google("directions", {"routes": [route]}, **trip)
     assert found["takes"] == "20 mins"
-    assert found["steps"] == ["Bus 1A towards Town, from Here to There, 3 stops"]
+    assert found["steps"][0] == "Walk 5 minutes, 400 metres"
+    assert found["steps"][1:] == ["Bus 1A towards Town, from Here to There, 3 stops"]
 
 
 async def test_no_bus_at_night_is_explained(google):
     trip = {"start": "Koramangala", "destination": "Mysuru", "travel_by": "bus_or_train"}
+    trip["start_from"] = "they_named_this_place"
     found = await google("directions", {"routes": [{"legs": [{"steps": [{}]}]}]}, **trip)
-    assert "no bus" in found["advice"]
+    assert "no such ride" in found["advice"]
 
 
 def test_time_to_set_out():
@@ -1008,15 +1016,82 @@ async def test_a_promise_without_action_is_noticed_once(call, settings, outbound
 
     monkeypatch.setattr("worker.session.unkept_promise", unkept_promise)
     call.notify = notify
-    await session._keep_promises(call, outbound, settings)
-    assert news == []  # Purti has just asked something, so it is the elder's turn.
     say(call, "agent", "Let me phone the shop.")
-    await session._keep_promises(call, outbound, settings)
-    await session._keep_promises(call, outbound, settings)
-    assert len(news) == 1 and "phoning the shop" in news[0]
+    for _ in range(4):
+        await session._keep_promises(call, outbound, settings)
+    assert len(news) == 2 and "phoning the shop" in news[0]
     call.last_heard = time.monotonic()
     await session._keep_promises(call, outbound, settings)
-    assert len(news) == 2
+    assert len(news) == 3
+
+
+async def test_an_earlier_use_of_a_tool_does_not_keep_a_new_promise(settings, monkeypatch):
+    label = {"starts_something_now": True, "what": "checking", "needs_elders_answer_first": False}
+    label |= {"already_started_or_done": True, "only_offers_to_look_something_up": False}
+
+    async def answer(*_):
+        return checks.Promise(**label)
+
+    monkeypatch.setattr(checks, "_ask", answer)
+    before = ["Elder: And by bus?", "[Purti used directions]", "Purti: Twenty minutes."]
+    promise = ["Elder: And the metro?", "Purti: I am checking now."]
+    assert await checks.unkept_promise(settings, before + promise) == "checking"
+    done = [promise[0], "[Purti used directions]", promise[1]]
+    assert await checks.unkept_promise(settings, before + done) == ""
+    failed = [promise[0], "[Purti used directions, which failed]", promise[1]]
+    assert await checks.unkept_promise(settings, before + failed) == "checking"
+
+
+def test_numbers_that_nobody_gave_are_noticed():
+    sources = ['{"takes": "29 mins", "leaves": "16:30", "phone": "080 5550 1234"}', "₹1,20,000"]
+    without = checks.numbers_without_source
+    assert without("ಇದು 29 ನಿಮಿಷ, ೪:೩೦ ಕ್ಕೆ", sources) == []
+    assert without("Call 0805550 1234. It costs 120000 rupees.", sources) == []
+    assert without("Only 15 minutes, with 2 stops", sources) == ["15"]
+
+
+async def test_purti_hangs_up_only_when_asked(call, settings, outbound, errand):
+    toolbox = elder_toolbox(call, settings, outbound)
+    say(call, "elder", "Okay bye, cut the call now")
+
+    async def hang_up(**changes):
+        toolbox.new_turn()
+        wish = {"elders_words": "cut the call now", "why": "they_asked_to_hang_up"}
+        return await toolbox.execute("hang_up", wish | changes)
+
+    assert "error" in await hang_up(why="my_own_idea")
+    assert "error" in await hang_up(elders_words="please finish everything")
+    assert "still arranging" in (await hang_up())["error"]
+    assert (await hang_up())["done"]
+
+
+async def test_a_guessed_town_is_never_looked_up(call, settings, outbound):
+    toolbox = elder_toolbox(call, settings, outbound)
+    guess = {"town": "Kumta", "region": "India", "town_from": "they_did_not_say_where"}
+    assert "which town" in (await toolbox.execute("weather_and_time", guess))["error"]
+
+
+@pytest.mark.parametrize(
+    ("words", "refused"),
+    [
+        ("My name is Kumta", True),
+        ("ನನ್ನ ಹೆಸರು ಕುಮ್ಟಾ", True),
+        ("I live in Kumta", False),
+        ("कुमटा में मौसम कैसा है", False),
+    ],
+)
+def test_a_name_is_not_a_town(call, words, refused):
+    say(call, "elder", words)
+    # The label is not trusted on its own, whichever way it is wrong.
+    label = "they_named_this_place" if refused else "they_did_not_say_where"
+    assert bool(checks.guessed_place(call, "Kumta", label)) == refused
+
+
+async def test_a_shared_document_is_not_taken_for_one_read_aloud(call, settings, outbound):
+    call.papers.append("Dear pensioner, bring your certificate.")
+    toolbox = elder_toolbox(call, settings, outbound)
+    words = {"document_text": call.papers[0], "explain_in": "en-IN"}
+    assert "in your notes" in (await toolbox.execute("explain_document", words))["error"]
 
 
 def test_an_echo_is_recognised_in_another_script(call):
@@ -1233,7 +1308,7 @@ async def test_air_is_measured_on_the_indian_scale(settings, monkeypatch, aqi, w
 async def test_a_town_abroad_is_not_taken_for_one_in_india(call, settings, monkeypatch):
     abroad = {"name": "Madalipay", "country": "Philippines", "country_code": "PH"}
     answering(monkeypatch, {"/search": {"results": [abroad]}})
-    found = await weather_tool(call, settings).run(town="Madali", region="Karnataka")
+    found = await weather_tool(call, settings).run("Madali", "Karnataka", "they_named_this_place")
     assert "in Karnataka" in found["error"]
 
 

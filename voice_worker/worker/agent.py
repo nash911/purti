@@ -33,8 +33,10 @@ class LiteLLMService(OpenAILLMService):
         system_prompt: str,
         reminder: Callable[[], str] | None = None,
         has_time_to_think: Callable[[], bool] = lambda: False,
+        papers: Callable[[], str] = lambda: "",
     ):
         """`reminder` is added to every request, after the conversation, and never saved.
+        `papers` is added to the prompt, and can grow during the call.
 
         Thinking makes a reply start seconds later, so it needs a moment when nobody is waiting.
         """
@@ -49,6 +51,7 @@ class LiteLLMService(OpenAILLMService):
         self._quick_settings = settings.model_copy(update={"litellm_reasoning_effort": None})
         self._reminder = reminder
         self._has_time_to_think = has_time_to_think
+        self._papers = papers
         self._replies_underway = 0
         self._replied_at = -_SECONDS_UNTIL_HEARD
 
@@ -69,7 +72,7 @@ class LiteLLMService(OpenAILLMService):
     async def get_chat_completions(self, context: LLMContext):
         params = await self.get_llm_adapter().get_llm_invocation_params(
             context,
-            system_instruction=self._settings.system_instruction,
+            system_instruction=f"{self._settings.system_instruction}{self._papers()}",
             convert_developer_to_user=True,
         )
         options = {

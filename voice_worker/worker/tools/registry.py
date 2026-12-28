@@ -1,6 +1,7 @@
 """Runs the tools the agent chooses, and logs what happened."""
 
 import asyncio
+import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -106,6 +107,8 @@ class Toolbox:
             self.running -= 1
         if "error" in result:
             self._done.discard(name)
+        else:
+            call.facts.append(json.dumps(result, ensure_ascii=False, default=str))
         if not tool.logged:
             return result
         call.journal.append(f"[Purti used {name}{', which failed' if 'error' in result else ''}]")

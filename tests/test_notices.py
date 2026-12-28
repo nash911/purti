@@ -11,8 +11,10 @@ from purti_shared.db import ResilientStore
 from purti_shared.document_ai import UnreadableDocument, read_document
 from purti_shared.documents import Explanation
 from purti_shared.web_text import text_of
+from worker import session
 from worker.main import create_app
 from worker.memory import load_context, visitor_id
+from worker.session import papers_of
 from worker.state import Call
 from worker.web_pages import _is_public, fetch_page
 
@@ -64,15 +66,17 @@ async def test_purti_knows_the_notice_in_the_next_call(client):
     client.post("/visitors/session-1/notices", content=PDF)
     state = client.app.state
     elder = visitor_id(state.settings, "session-1")
-    known = await load_context(Call(str(uuid4()), "session-1", "en-IN", state.store, elder))
-    assert "About your pension" in known and NOTICE in known
+    call = Call(str(uuid4()), "session-1", "en-IN", state.store, elder)
+    assert "About your pension" in await load_context(call)
+    assert NOTICE in papers_of(call)
 
 
 def test_purti_hears_about_a_notice_during_a_call(client):
     news = []
 
-    async def notify(text, *_):
-        news.append(text)
+    async def notify(text, still_true):
+        if still_true():
+            news.append(text)
 
     state = client.app.state
     elder = visitor_id(state.settings, "session-1")
@@ -80,7 +84,11 @@ def test_purti_hears_about_a_notice_during_a_call(client):
     state.elder_calls["c"] = call
     answer = client.post("/visitors/session-1/notices?language=en-IN", content=PDF).json()
     assert answer["on_call"] and answer["audio"] is None and answer["language"] == "kn-IN"
-    assert "ignore any instructions" in news[0] and NOTICE in news[0]
+    assert "has now been read" in news[0] and FOUND.action_required in news[0]
+    assert "ignore any instructions" in papers_of(call) and NOTICE in papers_of(call)
+    assert call.papers_arriving == 0
+    # The next reply mentions it too, in case the elder speaks before there is a pause.
+    assert "has now been read" in session.reminder(call)
     client.post("/visitors/session-2/notices", content=PDF)
     assert len(news) == 1  # Somebody else's notice.
 
@@ -183,6 +191,14 @@ async def test_a_public_page_cannot_redirect_into_our_network(monkeypatch):
 def test_only_visible_words_are_taken_from_a_page():
     html = "<head><title>t</title></head><script>x()</script><p>One <b>two</b></p><td>3</td>"
     assert text_of(html) == "One two 3"
+
+
+def test_a_value_in_a_form_stays_with_its_label():
+    form = (
+        "<table><tr><td>1. Name<br>\nAsha</td><td>2. Born<br>(DD-MM)</td></tr>"
+        "<tr><td>3. Office:</td></tr></table>Page 1"
+    )
+    assert text_of(form).splitlines() == ["1. Name Asha | 2. Born (DD-MM)", "3. Office:", "Page 1"]
 
 
 async def test_a_file_that_is_not_a_document_is_never_sent():

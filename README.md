@@ -46,7 +46,7 @@ Browser and phone calls run through the same pipeline: caller → Saaras → Sar
 - **Recordings are private.** Browser calls are recorded while `RECORD_CALLS` is on, and the page says so. The places Purti phones are not recorded. "Forget Me" deletes recordings too.
 - **Memories stay private.** Each browser has its own memory, which starts empty. Purti uses the name typed on the page, or asks for it, and callers with a hidden number are never remembered. Saying "forget me", or pressing the "Forget Me" button, deletes everything saved, including past transcripts.
 
-**Notices can be shared on the page,** as a file, a link or one of three made-up samples. This stands in for the email inbox that the real product would connect to. Purti says what the notice asks for, by when, and what happens otherwise. During a call it brings up the notice by itself and answers questions about it. Links can only lead to public addresses, never into our own network (`voice_worker/worker/web_pages.py`).
+**Notices can be shared on the page,** as a file, a link or one of three made-up samples. This stands in for the email inbox that the real product would connect to. Purti says what the notice asks for, by when, and what happens otherwise. During a call it brings up the notice by itself and answers questions about it from its full text, tells filled-in boxes from empty ones, and knows when one is still being read. Links can only lead to public addresses, never into our own network (`voice_worker/worker/web_pages.py`).
 
 **The live view** (`voice_worker/worker/panel.py`) shows each visitor their own conversation, what Purti looks up, and both sides of its phone calls, which they can also hear.
 
@@ -64,8 +64,9 @@ Browser and phone calls run through the same pipeline: caller → Saaras → Sar
 
 - **After a search:** is each page really about what the caller asked for? Others are left out. If only the spelling or the road differs, Purti asks whether that is the place they mean, because names are easily misheard. If the quick search is not enough, a more thorough one follows.
 - **Before phoning, or telling a place something:** Purti has to quote the caller's own words, and code checks that they were really said on this call. So an old wish does not lead to a call, and an old joke does not reach a clinic as a fact.
+- **After each reply:** did Purti say it is doing something without doing it, or give a time, distance or price that no source contains? Then it is told to act, or to check and correct itself.
+- **Before looking up a place:** did the caller really name it, or is it a person's name or a guess? Then Purti asks.
 - **Before hanging up on a place:** is a question still open, or did they give a time, date or amount that cannot exist? Then Purti clears it up first, or tells the caller that it is uncertain.
-- **After each reply:** did Purti say it would do something without doing it? Then it is told to do it now, or to say honestly that it cannot.
 
 Both calls share one process, so run a single `voice-worker` instance.
 

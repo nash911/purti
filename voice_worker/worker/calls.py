@@ -68,6 +68,9 @@ async def forget_visitor(request: Request, session_id: str) -> None:
         call.name = ""
         call.transcript.clear()
         call.journal.clear()
+        call.papers.clear()
+        call.facts.clear()
+        call.paper_news = ""
     await forget_elder(request.app.state.store, elder_id)
     recordings: Recordings | None = request.app.state.recordings
     if recordings:

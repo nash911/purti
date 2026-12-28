@@ -69,6 +69,9 @@ def memory_tools(call: Call) -> list[Tool]:
         call.name = ""
         call.transcript.clear()
         call.journal.clear()
+        call.papers.clear()
+        call.facts.clear()
+        call.paper_news = ""
         call.tasks = ""
         await call.finish_saving()
         await forget_elder(store, call.elder_id)

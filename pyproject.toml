@@ -30,6 +30,7 @@ packages = [
 # Only the voice-worker image installs this group; it keeps the api image small.
 [tool.poetry.group.voice.dependencies]
 pipecat-ai = { version = ">=1.18,<2", extras = ["sarvam", "silero", "websocket"] }
+pypdf = ">=6"
 
 [tool.poetry.group.dev.dependencies]
 pytest = "*"

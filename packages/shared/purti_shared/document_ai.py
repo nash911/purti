@@ -8,11 +8,16 @@ import asyncio
 import httpx
 
 from .config import Settings
+from .pdf_layout import missed_by
 from .web_text import text_of
 
 _URL = "https://api.sarvam.ai/doc-ai/v1/job"
 _SECONDS = 60
 _POLL_SECONDS = 1
+_AS_PRINTED = (
+    "[Some pages again, laid out as printed, because words were missed above. A value stands "
+    "below or beside its label. Ticks are only shown above.]"
+)
 _READ = ("completed", "partially_completed")
 _FINISHED = (*_READ, "failed", "rejected")
 
@@ -31,6 +36,12 @@ def kind_of(data: bytes) -> tuple[str, str] | None:
         if data.startswith(start):
             return ending, media_type
     return None
+
+
+def _is_print_mark(block: dict) -> bool:
+    """Page numbers and codes in the margin. One was taken for an application number."""
+    margin = block.get("layout_tag") in ("sidebar", "page-number", "header", "footer")
+    return margin and not any(char.isalpha() for char in block["text"])
 
 
 async def read_document(settings: Settings, data: bytes) -> str:
@@ -64,6 +75,9 @@ async def read_document(settings: Settings, data: bytes) -> str:
         for document in found["documents"]
         for page in document.get("pages") or []
         for block in sorted(page.get("blocks") or [], key=lambda one: one["reading_order"])
-        if block.get("text")
+        if block.get("text") and not _is_print_mark(block)
     ]
-    return text_of("\n".join(blocks))
+    text = text_of("\n".join(blocks))
+    if ending == "pdf" and (missed := await asyncio.to_thread(missed_by, text, data)):
+        text += f"\n\n{_AS_PRINTED}\n{missed}"
+    return text

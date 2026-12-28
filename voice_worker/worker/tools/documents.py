@@ -11,6 +11,11 @@ from .registry import Result, Tool
 
 def explain_document_tool(call: Call, settings: Settings) -> Tool:
     async def explain_document(document_text: str, explain_in: str) -> Result:
+        if call.papers and not call.elder_said(document_text):
+            return {
+                "error": "They did not read this aloud. It was shared on the page, has been "
+                "explained already, and is in your notes. Answer from its words there."
+            }
         explanation, translation = await explain_notice(settings, document_text, explain_in)
         call.save(
             call.store.insert(
@@ -45,7 +50,8 @@ def explain_document_tool(call: Call, settings: Settings) -> Tool:
     return Tool(
         name="explain_document",
         description="Work out what an official letter, notice, bill or form asks for and by when. "
-        "Use it when the elder has finished reading one aloud. If they are still reading, wait.",
+        "Use it only when the elder has finished reading one aloud, never for one shared on the "
+        "page. If they are still reading, wait.",
         run=explain_document,
         parameters={
             "document_text": {

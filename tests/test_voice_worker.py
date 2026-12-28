@@ -107,9 +107,11 @@ async def test_echoes_are_not_passed_on():
 
 
 async def test_language_check_needs_evidence(monkeypatch):
-    spoken, wish = "", "No"
+    spoken, wish, sure = "", "No", True
 
     async def answer(settings, messages, **_):
+        if "Which is it really" in messages[0]["content"]:
+            return spoken.rpartition("| ")[2] if sure else "Kannada"
         return wish if "They name a language" in messages[0]["content"] else spoken
 
     async def check(text, heard_as="kn-IN"):
@@ -118,7 +120,13 @@ async def test_language_check_needs_evidence(monkeypatch):
     monkeypatch.setattr(checks, "chat", answer)
     spoken = "mujhe, hai | Hindi"
     assert await check("ಮುಝೆ ಡಾಕ್ಟರ್ ಸೆ ಮಿಲ್ನಾ ಹೈ") == "hi-IN"
+    sure = False  # Only a few borrowed words, or laughter.
+    assert await check("ಮುಝೆ ಡಾಕ್ಟರ್ ಸೆ ಮಿಲ್ನಾ ಹೈ") is None
+    sure = True
     assert await check("ಓಕೆ ಥ್ಯಾಂಕ್ ಯು") is None  # Too short to tell.
+    assert await check("ಓಕೆ ಓಕೆ ಥ್ಯಾಂಕ್ ಯು ವೆರಿ ಮಚ್") is None  # Said in every language.
+    spoken = "hog, beku | Kannada"  # Joined into one word.
+    assert await check("नाळे बेळिग्गे डॉक्टर होगबेकु", "hi-IN") == "kn-IN"
     spoken = "what, is | English"  # A translation, not what they said.
     assert await check("ಪಾಸ್ಪೋರ್ಟ್ ಆಫೀಸ್ ಟೈಮಿಂಗ್ ಏನು?") is None
     assert await check("English newspaper", "en-IN") is None
@@ -127,6 +135,8 @@ async def test_language_check_needs_evidence(monkeypatch):
     wish = "Hindi"
     assert await check("Hindi cinema", "en-IN") is None
     assert await check("Please speak Hindi", "en-IN") == "hi-IN"
+    wish = "Kannada"
+    assert await check("मुझे हिंदी नहीं आती, कन्नड़", "hi-IN") == "kn-IN"
 
 
 async def test_long_silences_in_speech_are_shortened():
