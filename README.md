@@ -64,6 +64,7 @@ Browser and phone calls run through the same pipeline: caller → Saaras → Sar
 
 - **After a search:** is each page really about what the caller asked for? Others are left out. If only the spelling or the road differs, Purti asks whether that is the place they mean, because names are easily misheard. If the quick search is not enough, a more thorough one follows.
 - **Before phoning, or telling a place something:** Purti has to quote the caller's own words, and code checks that they were really said on this call. So an old wish does not lead to a call, and an old joke does not reach a clinic as a fact.
+- **Before phoning a place:** what will the person who answers ask for? Whatever is not known yet, Purti asks the caller in one go, so that the place does not have to wait.
 - **After each reply:** did Purti say it is doing something without doing it, or give a time, distance or price that no source contains? Then it is told to act, or to check and correct itself.
 - **Before looking up a place:** did the caller really name it, or is it a person's name or a guess? Then Purti asks.
 - **Before hanging up on a place:** is a question still open, or did they give a time, date or amount that cannot exist? Then Purti clears it up first, or tells the caller that it is uncertain.

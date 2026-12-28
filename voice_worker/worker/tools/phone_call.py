@@ -3,9 +3,11 @@
 import re
 import time
 
+from purti_shared.config import Settings
 from purti_shared.documents import LANGUAGE_NAMES
 
-from ..outbound import Errand, OutboundCalls
+from ..checks import prepare_call
+from ..outbound import Errand, OutboundCalls, same_place
 from ..state import Call
 from .registry import Result, Tool
 
@@ -19,21 +21,48 @@ _CHOSEN = (
 _MEANT_FOR = ("answer_or_wish_for_the_place", "only_thanks", "elder_is_talking_to_purti")
 
 _CAN_BE_TRUE = ("yes", "impossible_or_a_joke")
-_PHONE_NUMBER = re.compile(r"(?:phone|mobile|contact)\D{0,30}(\+?\d[\d -]{4,}\d)", re.I)
+_PHONE_NUMBER = re.compile(r"(phone|mobile|contact)\D{0,30}(\+?\d[\d -]{4,}\d)", re.I)
 
 
 def _odd_phone_number(message: str) -> str:
     """Models count digits badly, and speech recognition loses some."""
-    for found in _PHONE_NUMBER.findall(message):
+    for kind, found in _PHONE_NUMBER.findall(message):
         digits = re.sub(r"\D", "", found)
         local = re.sub(r"^(?:91(?=\d{10}$)|0+)", "", digits)
-        if not found.startswith("+") and len(local) not in (8, 10):
+        # Only a landline can have 8 digits, without its area code.
+        lengths = (10,) if kind.lower() == "mobile" else (8, 10)
+        if not found.startswith("+") and len(local) not in lengths:
             return f"The phone number has {len(digits)} digits, but it should have 10."
     return ""
 
 
-def phone_call_tools(call: Call, outbound: OutboundCalls) -> list[Tool]:
+def _ask_for(who: str, missing: list[str]) -> str:
+    return (
+        f"{who} will probably need this from the elder: {'; '.join(missing)}. Ask for all of it "
+        "together now, in one or two short and simple sentences, and add nothing else. When they "
+        "have answered, use make_phone_call at once, with their answers in goal. If they do not "
+        "know something or do not want to say it, call without it and do not ask again."
+    )
+
+
+def _ask_first(who: str, unchosen: bool, missing: list[str]) -> str:
+    steps = ["Not called yet."]
+    if unchosen:
+        steps.append(
+            f"The elder has not chosen {who}. Say in one short sentence that you found it, and "
+            "ask if you should call there."
+        )
+    if missing:
+        steps.append(_ask_for(who, missing))
+    return " ".join(steps)
+
+
+def phone_call_tools(call: Call, outbound: OutboundCalls, settings: Settings) -> list[Tool]:
     asked_at: float | None = None  # When Purti was told to let the elder choose.
+    # Places whose call was thought through, with what they will need that is known already.
+    prepared: dict[str, list[str]] = {}
+    asked_twice: set[str] = set()  # Never a third time.
+    unanswered: tuple[float, list[str]] | None = None  # What the elder was asked, and when.
     # What was already pointed out, and after which words of the elder. The model may be right after
     # all, so it is only made to think again.
     raised: set[tuple[str, float]] = set()
@@ -44,6 +73,24 @@ def phone_call_tools(call: Call, outbound: OutboundCalls) -> list[Tool]:
         raised.add((kind, call.last_heard))
         return new
 
+    async def prepare(
+        place: str, goal: str, background: str = "", again: bool = False
+    ) -> list[str]:
+        nonlocal unanswered
+        missing, prepared[place] = await prepare_call(
+            settings, call, place, goal, background, again
+        )
+        unanswered = (call.last_heard, missing) if missing else None
+        call.call_planned = place, len(call.transcript)
+        return missing
+
+    async def prepare_phone_call(what_they_want: str, place: str) -> Result:
+        # A call that is under way needs the elder's attention more than the next one does.
+        missing = [] if outbound.busy(call) else await prepare(place, what_they_want)
+        if missing:
+            return {"ask_the_elder": missing, "advice": _ask_for(place, missing)}
+        return {"ask_the_elder": [], "advice": "Nothing is missing. Use make_phone_call now."}
+
     async def make_phone_call(
         elders_words: str,
         who: str,
@@ -53,7 +100,7 @@ def phone_call_tools(call: Call, outbound: OutboundCalls) -> list[Tool]:
         call_back: bool,
         background: str = "",
     ) -> Result:
-        nonlocal asked_at
+        nonlocal asked_at, unanswered
         # In a long call the model may go back to an old wish instead of hearing the new one.
         stale = not call.news_came and not call.elder_said(elders_words, just_now=True)
         if stale and first_time("call"):
@@ -67,12 +114,29 @@ def phone_call_tools(call: Call, outbound: OutboundCalls) -> list[Tool]:
             return {"error": f"Not called yet. {problem} Ask the elder to say it again slowly."}
         # If the elder has spoken since then, they have had their say.
         had_their_say = asked_at is not None and call.last_heard > asked_at
-        if place_choice == "i_picked_it_myself" and not call_back and not had_their_say:
+        unchosen = place_choice == "i_picked_it_myself" and not call_back and not had_their_say
+        missing: list[str] = []
+        place = next((name for name in prepared if same_place(name, who)), None)
+        if place is None and call.is_planning_a_call and call.call_planned:
+            place = call.call_planned[0]  # "A taxi company" may have a name by now.
+        if place is None and not call_back and not outbound.busy(call):
+            missing, place = await prepare(who, goal, background), who
+        elif unanswered and call.last_heard <= unanswered[0]:
+            missing = unanswered[1]
+        elif unanswered and who not in asked_twice:
+            # They often answer only a part, or with "from my home".
+            missing, place = await prepare(who, goal, background, again=True), who
+            asked_twice.add(who)
+        # Under the name it has now, which may be a more exact one.
+        known = prepared[who] = prepared.get(place or who, [])
+        if unchosen or missing:
             asked_at = time.monotonic()
-            return {
-                "error": f"Not called yet. The elder has not chosen {who}. Say in one short "
-                "sentence that you found it, and ask if you should call there."
-            }
+            call.call_planned = who, len(call.transcript)
+            return {"error": _ask_first(who, unchosen, missing)}
+        if known:
+            background = f"{background}\nThey may ask for: {'; '.join(known)}".strip()
+        unanswered = None
+        call.call_planned = None
         return await outbound.start(call, Errand(who, goal, speak, background, call_back))
 
     async def tell_phone_call(
@@ -106,6 +170,7 @@ def phone_call_tools(call: Call, outbound: OutboundCalls) -> list[Tool]:
         return await outbound.tell(call, message, meant_for == "only_thanks")
 
     async def stop_phone_call() -> Result:
+        call.call_planned = None
         return outbound.stop(call)
 
     tell = Tool(
@@ -149,8 +214,9 @@ def phone_call_tools(call: Call, outbound: OutboundCalls) -> list[Tool]:
         name="make_phone_call",
         description="Phone a hospital, shop, office or helpline to get something done or find "
         "something out for the elder. You do not need a phone number: the system looks after "
-        "that. If the elder asked for the call, use this straight away. If it is your own idea, "
-        "ask them first. If you are still on another call, this one follows by itself.",
+        "that. If the elder asked for the call, use this straight away after prepare_phone_call. "
+        "If it is your own idea, ask them first. If you are still on another call, this one "
+        "follows by itself.",
         run=make_phone_call,
         parameters={
             "elders_words": {
@@ -192,9 +258,30 @@ def phone_call_tools(call: Call, outbound: OutboundCalls) -> list[Tool]:
             "background": {
                 "type": "string",
                 "description": "Anything already known that helps the call, such as what an "
-                "earlier call found out. Include health details only if the call needs them.",
+                "earlier call found out, and every answer the elder gave for this. Include health "
+                "details only if the call needs them.",
             },
         },
         optional=("background",),
+        slow=True,
     )
-    return [make, tell, stop]
+    think_ahead = Tool(
+        name="prepare_phone_call",
+        description="Always the first step when the elder wants something booked, ordered, "
+        "repaired, delivered or arranged, or a place phoned. Works out what that place will ask "
+        "for, and tells you what to ask the elder, if anything. It needs no details, so use it at "
+        "once instead of asking the elder something yourself. Then use make_phone_call.",
+        run=prepare_phone_call,
+        parameters={
+            "what_they_want": {
+                "type": "string",
+                "description": "In English, with every detail they gave",
+            },
+            "place": {
+                "type": "string",
+                "description": "The place they named, or its kind, such as a taxi company",
+            },
+        },
+        slow=True,
+    )
+    return [think_ahead, make, tell, stop]

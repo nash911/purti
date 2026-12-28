@@ -19,6 +19,7 @@ from .panel import Panels
 # When both people are in one room, each phone picks up what Purti says on the other.
 _ECHO_SECONDS = 15
 _ECHO_WORDS = 4
+_LINES_TO_ANSWER_IN = 6
 _LOOKS_LIKE = 0.5  # "Mandya" and "Maddur" do, "Mumbai" and "male" do not.
 _NEARLY_THE_SAME = 0.8  # Such as "Delhi" and "Dehi".
 _MOST = 0.6  # Of the words in a quotation, since the model may not copy it exactly.
@@ -46,6 +47,8 @@ class Call:
     paper_news_given: bool = False  # Whether the reply under way was asked to tell them.
     facts: list[str] = field(default_factory=list)  # What tools found out on this call.
     danger_flagged: bool = False
+    # The place to phone once the elder has answered, and how long the transcript was then.
+    call_planned: tuple[str, int] | None = None
     # How often the agent was asked to look again at something, after which words of the elder.
     doubted: Counter[tuple[str, float]] = field(default_factory=Counter)
     # The last language other than English they spoke. Letters are often read out in English.
@@ -90,6 +93,12 @@ class Call:
     @property
     def someone_spoke(self) -> bool:
         return any(line["role"] != "agent" for line in self.transcript)
+
+    @property
+    def is_planning_a_call(self) -> bool:
+        """After some more lines, they are talking about something else."""
+        planned = self.call_planned
+        return planned is not None and len(self.transcript) - planned[1] <= _LINES_TO_ANSWER_IN
 
     def latest_words(self) -> str:
         """What the elder said since Purti last spoke to them, or just before that."""

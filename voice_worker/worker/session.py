@@ -246,7 +246,7 @@ def elder_toolbox(call: Call, settings: Settings, outbound: OutboundCalls) -> To
     tools = [
         weather_tool(call, settings),
         explain_document_tool(call, settings),
-        *phone_call_tools(call, outbound),
+        *phone_call_tools(call, outbound, settings),
         *memory_tools(call),
         emergency_tool(call, settings),
         hang_up_tool(call, outbound),
@@ -313,6 +313,18 @@ def _about_papers(call: Call) -> str:
             "aloud. The office fills in the empty boxes for office use, not them. "
         )
     return ""
+
+
+def _about_a_planned_call(call: Call) -> str:
+    if not call.is_planning_a_call or call.call_planned is None:
+        return ""
+    who = call.call_planned[0]
+    return (
+        f"You are about to phone {who} and have asked the elder what you need for it. If their "
+        "latest words answer that, even in part, or tell you to go ahead, use make_phone_call now, "
+        "with everything they said. Ask nothing more and look nothing up first. If they do not "
+        "want the call, or talk about something else, go along with that. "
+    )
 
 
 def reminder(call: Call, outbound: OutboundCalls | None = None, can_search: bool = False) -> str:
@@ -383,7 +395,7 @@ def reminder(call: Call, outbound: OutboundCalls | None = None, can_search: bool
     return (
         f"In India it is now {now_there:%I:%M %p} on {now_there:%A, %d %B}, and tomorrow is "
         f"{now_there + timedelta(days=1):%A, %d %B}. {last_night}{tasks}{phone_call} "
-        f"{_about_papers(call)}{now}{ending}{name}{reply} "
+        f"{_about_papers(call)}{_about_a_planned_call(call)}{now}{ending}{name}{reply} "
         "If they doubt a fact, check it again with a tool instead of repeating it. If "
         "they say goodbye or want to stop, use hang_up. "
         f"{danger}{look_up}When you reply, use one short sentence of at most 15 words, or two if "
@@ -391,7 +403,9 @@ def reminder(call: Call, outbound: OutboundCalls | None = None, can_search: bool
         "name, or ask if they need anything else. Never estimate: a fare, price, time, score or "
         "road that no tool gave you is not known, so say just that. "
         # The model does what comes last most reliably. Further up, it often asked for details.
-        "If a tool can find this out, call it now, without words and without asking anything first."
+        "If a tool can find this out, call it now, without words and without asking anything "
+        "first. If they want something booked, ordered, repaired or arranged, or a place phoned, "
+        "that tool is prepare_phone_call."
     ).strip()
 
 
@@ -549,6 +563,8 @@ async def _mind_silence(
 _REASONS_TO_ASK = ("choose_an_option", "accept_a_price_or_condition", "give_a_missing_detail")
 _NO_NEED_TO_ASK = {
     "confirm_what_they_already_asked_for": "They already want this, so go ahead and agree to it.",
+    "choose_though_they_said_any_will_do": "They left this to you. Choose the first one that fits "
+    "what they said, and go ahead.",
     "check_if_they_need_anything_else": "Use finish_call if the elder could act on what you know.",
 }
 
@@ -857,6 +873,7 @@ async def _converse(
             return
         toolbox.new_turn()
         call.news_came = True
+        call.facts.append(news)  # What a place said on the phone is a source too.
         message = {"role": "user", "content": f"[Update] {news}"}
         await worker.queue_frame(LLMMessagesAppendFrame([message], run_llm=True))
 

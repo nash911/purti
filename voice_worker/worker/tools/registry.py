@@ -80,6 +80,12 @@ class Toolbox:
         tool = self._tools.get(name)
         if tool is None:
             return {"error": f"There is no tool called {name}."}
+        # Models write "" for something they could have left out.
+        arguments = {
+            key: value
+            for key, value in arguments.items()
+            if not (key in tool.optional and isinstance(value, str) and not value.strip())
+        }
         self._uses += 1
         if self._uses > MAX_TOOL_USES_PER_TURN and not tool.ends_call:
             return {"error": "Enough tools for one turn. Answer now with what you have."}

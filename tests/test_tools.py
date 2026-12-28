@@ -40,6 +40,7 @@ from worker.state import Call, in_english_letters
 from worker.tasks import update_tasks
 from worker.tools.cricket import _Scores, cricket_tool
 from worker.tools.maps import _later, maps_tools
+from worker.tools.phone_call import _odd_phone_number
 from worker.tools.registry import MAX_TOOL_USES_PER_TURN, Toolbox
 from worker.tools.schemes import schemes_tool
 from worker.tools.search_api import find_pages
@@ -48,6 +49,14 @@ from worker.tools.weather import _air, _likely, weather_tool
 
 SETTINGS = Settings()
 ELDER = "00000000-0000-0000-0000-000000000001"
+
+
+@pytest.fixture(autouse=True)
+def nothing_to_prepare(monkeypatch):
+    async def prepare_call(*_):
+        return [], []
+
+    monkeypatch.setattr("worker.tools.phone_call.prepare_call", prepare_call)
 
 
 @pytest.fixture
@@ -950,6 +959,103 @@ async def test_purti_asks_before_phoning_a_place_it_picked(call, settings, outbo
     outbound.end_all_for(call)
 
 
+async def test_the_elder_is_asked_before_the_place_is_phoned(call, settings, outbound, monkeypatch):
+    thought_about = []
+
+    async def prepare_call(_settings, _call, who, _goal, _background, again):
+        thought_about.append(again)
+        return ["which day"] if again else ["patient's age", "which day"], ["name: Asha"]
+
+    async def dial(_):
+        return "+00", None
+
+    monkeypatch.setattr("worker.tools.phone_call.prepare_call", prepare_call)
+    outbound._dial = dial
+    toolbox = elder_toolbox(call, settings, outbound)
+    say(call, "elder", "Call the hospital")
+    picked = CALL | {"place_choice": "i_picked_it_myself"}
+    asked = (await toolbox.execute("make_phone_call", picked))["error"]
+    # Everything in one go, together with whether to call this place at all.
+    assert "patient's age; which day" in asked and "if you should call" in asked
+    assert "about to phone City Hospital" in reminder(call)
+    call.last_heard = time.monotonic()  # They answered only a part.
+    asked = (await toolbox.execute("make_phone_call", picked))["error"]
+    assert "which day" in asked and "age" not in asked
+    call.last_heard = time.monotonic()
+    assert (await toolbox.execute("make_phone_call", picked))["status"] == "ringing"
+    assert "about to phone" not in reminder(call)
+    assert thought_about == [False, True]  # They are never asked a third time.
+    outbound.end_all_for(call)
+
+
+async def test_a_prepared_call_waits_for_the_answers(call, settings, outbound, monkeypatch):
+    async def prepare_call(*about):
+        return [] if about[-1] else ["which day"], ["name: Asha"]
+
+    async def dial(_):
+        return "+00", None
+
+    monkeypatch.setattr("worker.tools.phone_call.prepare_call", prepare_call)
+    outbound._dial = dial
+    toolbox = elder_toolbox(call, settings, outbound)
+    say(call, "elder", "Call the hospital")
+    wish = {"what_they_want": "An appointment", "place": "an eye clinic"}
+    assert (await toolbox.execute("prepare_phone_call", wish))["ask_the_elder"] == ["which day"]
+    assert "which day" in (await toolbox.execute("make_phone_call", CALL))["error"]
+    call.last_heard = time.monotonic()
+    assert (await toolbox.execute("make_phone_call", CALL))["status"] == "ringing"
+    assert "name: Asha" in next(iter(outbound._calls.values())).errand.background
+    outbound.end_all_for(call)
+
+
+async def test_only_what_the_elder_must_tell_is_asked(call, settings, monkeypatch):
+    def detail(name, needed="always", comes_from="the_elder", answer="not_known"):
+        return {
+            "detail": name,
+            "needed": needed,
+            "comes_from": comes_from,
+            "answer": answer,
+            "words_about_it": "10 AM" if answer == "known" else "",
+        }
+
+    details = [
+        detail("luggage", "sometimes"),
+        detail("price", comes_from="the_place"),
+        detail("caller's mobile number"),
+        detail("mobile number for confirmation"),
+        detail("passenger name", "sometimes"),
+        detail("pickup time", answer="known"),
+        detail("driver", answer="elder_cannot_or_will_not_say"),
+        detail("payment", "usually"),
+        *(detail(f"need {number}") for number in range(3)),
+    ]
+    plan = {
+        "kind_of_place": "taxi",
+        "they_will_ask": [],
+        "elders_mobile_number": "not_given",
+        "details": details,
+        "urgent": False,
+    }
+    plan["elder_wants"] = "something_done"
+
+    async def answer(*_):
+        return checks._Preparation.model_validate(plan)
+
+    monkeypatch.setattr(checks, "_ask", answer)
+    prepared = await checks.prepare_call(settings, call, "Taxi", "Book", "")
+    number = "their own mobile number"
+    needs = ["need 0", "need 1", "need 2"]
+    assert prepared == ([*needs, "their name", number], ["pickup time: 10 AM"])
+    call.name = "Asha"
+    prepared = await checks.prepare_call(settings, call, "Taxi", "Book", "", again=True)
+    assert prepared[0] == needs
+    for change in ({"urgent": True}, {"elder_wants": "only_information"}):
+        monkeypatch.setitem(plan, *next(iter(change.items())))
+        assert (await checks.prepare_call(settings, call, "Taxi", "Book", ""))[0] == []
+        monkeypatch.undo()
+        monkeypatch.setattr(checks, "_ask", answer)
+
+
 TELL = {
     "elders_words": "I am seventy",
     "message": "They are 70 years old",
@@ -1369,3 +1475,15 @@ async def test_the_backup_search_is_used_only_when_exa_fails(settings, monkeypat
     only_exa = settings.model_copy(update={"exa_api_key": SecretStr("key")})
     with pytest.raises(httpx.HTTPStatusError):
         await find_pages(only_exa, "gold")
+
+
+@pytest.mark.parametrize(
+    ("message", "is_odd"),
+    [
+        ("Mobile number 90000001", True),
+        ("Mobile number 9000000001", False),
+        ("Phone number 24000000", False),  # A landline.
+    ],
+)
+def test_a_mobile_number_has_ten_digits(message, is_odd):
+    assert bool(_odd_phone_number(message)) is is_odd
