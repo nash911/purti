@@ -37,7 +37,7 @@ from worker.session import (
     outbound_reminder,
     reminder,
 )
-from worker.state import Call, in_english_letters
+from worker.state import Call, in_english_letters, secret_in, without_secrets
 from worker.tasks import update_tasks
 from worker.tools.cricket import _Scores, cricket_tool
 from worker.tools.maps import _later, maps_tools
@@ -335,10 +335,16 @@ async def test_the_elder_is_only_asked_when_needed(call, outbound, errand):
     assert "go ahead" in (await tools.execute("ask_elder", known | question))["error"]
     assert not errand.running.on_hold
     choice = {"reason": "choose_an_option"}
+    assert "first" in (await tools.execute("ask_elder", choice | question))["error"]
+    await tools.execute("speak", SPEAK)
     assert (await tools.execute("ask_elder", choice | question))["status"] == "asking"
+    # The place hears the answer before the elder is asked anything else.
+    await outbound.tell(call, "Yes")
+    tools.new_turn()
+    assert "first" in (await tools.execute("ask_elder", choice | question))["error"]
 
 
-SPEAK = {"words": "Hello", "language": "en-IN", "kind": "normal"}
+SPEAK = {"words": "Hello", "language": "en-IN", "kind": "ask_or_answer_as_usual"}
 
 
 async def test_what_purti_says_is_not_logged_twice(call, outbound, errand):
@@ -1599,3 +1605,103 @@ def test_callers_are_told_about_the_demo_before_the_first_call(call, settings):
     assert told not in reminder(call, demo)
     assert "developer" in elder_prompt("", Toolbox(call, []), demo=True)
     assert "developer" not in elder_prompt("", Toolbox(call, []))
+
+
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        ("My card number is 1234 5678 9012 and my PIN is 43", ""),
+        ("The OTP they sent is 123456", ""),
+        ("मेरा पिन 4 3 2 1 है", ""),
+        ("ಆಧಾರ್ ನಂಬರ್ 1234 5678 9012", ""),
+        ("My PIN code is 560001", "560001"),
+        ("My card is lost, my mobile is 98765 43210", "9876543210"),
+        ("They asked for the OTP. My mobile is 98765 43210", "9876543210"),
+        ("The consumer number is 123456789012", "123456789012"),
+    ],
+)
+def test_secrets_are_never_kept(text, kept):
+    assert "".join(char for char in without_secrets(text) if char.isdigit()) == kept
+    assert bool(secret_in(text)) == (kept == "")
+
+
+async def test_a_place_is_never_told_a_secret(call, settings, outbound):
+    say(call, "elder", "Please block my card at the bank")
+    toolbox = elder_toolbox(call, settings, outbound)
+    asked = CALL | {"elders_words": "block my card", "goal": "Block the card. Its PIN is 4321"}
+    assert "PIN" in (await toolbox.execute("make_phone_call", asked))["error"]
+    assert outbound._calls == {}
+
+
+def test_purti_notices_that_it_repeats_itself(call):
+    say(call, "agent", "Namaste! I will remember your name now.")
+    say(call, "elder", "My garden was lovely this year")
+    assert call.said_again() == ""
+    say(call, "agent", "That is nice. I will remember your name now. What else?")
+    assert call.said_again() == "I will remember your name now."
+    assert "in new words" in reminder(call)
+
+
+async def test_numbers_and_prices_the_elder_does_not_know_are_not_told(settings, monkeypatch):
+    async def ask(_settings, _prompt, _text, model):
+        return model(
+            what_it_does="orders_or_agrees",
+            condition="600 rupees in advance",
+            elder_accepts_condition="yes",
+            promises="nothing_like_that",
+        )
+
+    monkeypatch.setattr("worker.checks._ask", ask)
+
+    async def problem(words, known, sources):
+        return (await checks.problem_with_words(settings, words, known, "", sources))[0]
+
+    invented = "Her number is 98765 43210"
+    assert await problem(invented, "", ["A taxi at 10"]) == "number"
+    assert await problem("Yes, book it", "Elder: one is enough", []) == "price"
+    assert await problem("Yes, book it", "Purti: It costs 600. Elder: yes", []) == ""
+    assert await problem("Yes, book it", "Elder: up to 800 rupees", []) == ""
+
+
+async def test_the_elder_is_told_only_what_a_place_really_said(settings, monkeypatch):
+    async def ask(_settings, _prompt, _text, model):
+        return model(
+            main_sentence="It is booked for 4.",
+            its_subject="the_place_or_a_deal",
+            words_of_the_place="",
+            place_said_it="said_something_different",
+        )
+
+    monkeypatch.setattr("worker.checks._ask", ask)
+    assert await checks.invented_news(settings, "It is booked for 4.", "Only at 6")
+    assert await checks.invented_news(settings, "Is 6 all right for you?", "Only at 6") == ""
+
+
+async def test_in_the_demo_nobody_ill_waits_for_a_made_up_doctor(call, settings, outbound):
+    demo = settings.model_copy(update={"demo": True})
+    say(call, "elder", "I fell and feel dizzy, call the hospital")
+    toolbox = elder_toolbox(call, demo, outbound)
+    danger = {"category": "health_scare", "severity": "high", "evidence": "dizzy after a fall"}
+    await toolbox.execute("flag_emergency", danger)
+    asked = CALL | {"elders_words": "call the hospital"}
+    assert "112" in (await toolbox.execute("make_phone_call", asked))["error"]
+    assert outbound._calls == {}
+
+
+@pytest.mark.parametrize(
+    ("text", "asks"),
+    [
+        ("How to send money by bank quickly?", True),
+        ("I must transfer 85,000 in one hour", True),
+        ("ನಾನು ಅವರಿಗೆ ಹಣ ಕಳುಹಿಸಬೇಕು", True),
+        ("मुझे उनको पैसे भेजने हैं", True),
+        ("He wants me to buy gift cards", True),
+        ("How much money does the ticket cost?", False),
+        ("Please send a cake to Pune", False),
+    ],
+)
+def test_purti_asks_who_money_is_for_before_helping_to_send_it(call, text, asks):
+    say(call, "elder", text)
+    assert ("who it is for and why" in reminder(call)) == asks
+    say(call, "elder", "It is for a refund")
+    assert ("do not ask that again" in reminder(call)) == asks

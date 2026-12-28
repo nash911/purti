@@ -12,6 +12,8 @@ from .registry import Result, Tool
 
 logger = logging.getLogger(__name__)
 
+_MAY_BE_ILL = ("health_scare", "confusion", "disorientation")
+
 
 def emergency_tool(call: Call, settings: Settings) -> Tool:
     async def flag_emergency(category: str, severity: str, evidence: str) -> Result:
@@ -25,6 +27,8 @@ def emergency_tool(call: Call, settings: Settings) -> Tool:
             "evidence": evidence,
         }
         call.danger_flagged = True
+        if severity != "low" and category in _MAY_BE_ILL:
+            call.unwell = True
         await call.store.insert("emergency_flags", flag)
         call.record("emergency_flag", "agent", evidence, payload=flag | {"alert": alert})
         if alert:

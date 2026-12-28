@@ -8,7 +8,7 @@ from purti_shared.documents import LANGUAGE_NAMES
 
 from ..checks import prepare_call
 from ..outbound import Errand, OutboundCalls, same_place
-from ..state import Call
+from ..state import Call, secret_in
 from .registry import Result, Tool
 
 # Labels the model is good at choosing. The code decides what each of them allows.
@@ -26,6 +26,10 @@ _ABOUT = (
 _DIALLED = re.compile(r"\d[\d -]{5,}\d")
 _MEANT_FOR = ("answer_or_wish_for_the_place", "only_thanks", "elder_is_talking_to_purti")
 
+_KEEP_SECRET = (
+    "No place may be told a {}. Leave it out completely and try again now. Then tell the elder "
+    "never to say it to anyone."
+)
 _CAN_BE_TRUE = ("yes", "impossible_or_a_joke")
 _PHONE_NUMBER = re.compile(r"(phone|mobile|contact)\D{0,30}(\+?\d[\d -]{4,}\d)", re.I)
 
@@ -90,6 +94,18 @@ def phone_call_tools(call: Call, outbound: OutboundCalls, settings: Settings) ->
         raised.add((kind, call.last_heard))
         return new
 
+    def cannot_help_the_ill() -> str:
+        """In the demo no real doctor would answer. After a second look it may be something else."""
+        if not (settings.demo and call.unwell and first_time("unwell")):
+            return ""
+        return (
+            "Not called. They may be unwell, and in this demo version the call would only reach "
+            "the developer, who is no doctor and cannot send help. Say so plainly, and ask them "
+            "to call 112 themselves now, or their own doctor if it is not urgent, and to have "
+            "someone come to them. Only if this call has nothing to do with their health, try "
+            "again."
+        )
+
     async def prepare(
         place: str, goal: str, background: str = "", again: bool = False
     ) -> list[str]:
@@ -103,6 +119,8 @@ def phone_call_tools(call: Call, outbound: OutboundCalls, settings: Settings) ->
 
     async def prepare_phone_call(what_they_want: str, place: str, call_is_about: str) -> Result:
         if refusal := _not_a_place(place, call_is_about):
+            return {"error": refusal}
+        if refusal := cannot_help_the_ill():
             return {"error": refusal}
         # A call that is under way needs the elder's attention more than the next one does.
         missing = [] if outbound.busy(call) else await prepare(place, what_they_want)
@@ -123,6 +141,8 @@ def phone_call_tools(call: Call, outbound: OutboundCalls, settings: Settings) ->
         nonlocal asked_at, unanswered
         if refusal := _not_a_place(who, call_is_about):
             return {"error": refusal}
+        if refusal := cannot_help_the_ill():
+            return {"error": refusal}
         # In a long call the model may go back to an old wish instead of hearing the new one.
         stale = not call.news_came and not call.elder_said(elders_words, just_now=True)
         if stale and first_time("call"):
@@ -132,6 +152,8 @@ def phone_call_tools(call: Call, outbound: OutboundCalls, settings: Settings) ->
                 "question about it, call again. If they are about something else, reply to that "
                 "and do not call."
             }
+        if secret := secret_in(f"{who} {goal} {background}"):
+            return {"error": f"Not called yet. {_KEEP_SECRET.format(secret)}"}
         if (problem := _odd_phone_number(f"{goal} {background}")) and first_time("number"):
             return {"error": f"Not called yet. {problem} Ask the elder to say it again slowly."}
         # If the elder has spoken since then, they have had their say.
@@ -190,6 +212,8 @@ def phone_call_tools(call: Call, outbound: OutboundCalls, settings: Settings) ->
                 "error": "Not passed on, because it cannot be true. It was a joke or was misheard. "
                 "Say so lightly, and ask the elder for the real answer."
             }
+        if secret := secret_in(message):
+            return {"error": f"Not passed on. {_KEEP_SECRET.format(secret)}"}
         if (problem := _odd_phone_number(message)) and first_time("number"):
             return {"error": f"Not passed on. {problem} Ask the elder to say it again slowly."}
         return await outbound.tell(call, message, meant_for == "only_thanks")

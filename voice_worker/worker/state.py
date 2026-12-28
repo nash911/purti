@@ -25,6 +25,10 @@ _NEARLY_THE_SAME = 0.8  # Such as "Delhi" and "Dehi".
 _MOST = 0.6  # Of the words in a quotation, since the model may not copy it exactly.
 
 
+_LINES_BACK = 6
+_WORDS_TO_REPEAT = 5  # Shorter lines, such as "I am calling them now", may come again.
+_NEARLY_THE_SAME_LINE = 0.8
+
 _GIVES_A_NAME = re.compile(r"\bnames?\b|\bcalled\b|hesar|\bnaam\b|ಹೆಸರ|ನೇಮ್|नाम|नेम", re.I)
 
 
@@ -48,6 +52,7 @@ class Call:
     paper_news_given: bool = False  # Whether the reply under way was asked to tell them.
     facts: list[str] = field(default_factory=list)  # What tools found out on this call.
     danger_flagged: bool = False
+    unwell: bool = False  # They may need medical help.
     # The place to phone once the elder has answered, and how long the transcript was then.
     call_planned: tuple[str, int] | None = None
     # How often the agent was asked to look again at something, after which words of the elder.
@@ -103,6 +108,18 @@ class Call:
         """After some more lines, they are talking about something else."""
         planned = self.call_planned
         return planned is not None and len(self.transcript) - planned[1] <= _LINES_TO_ANSWER_IN
+
+    def said_again(self) -> str:
+        """What Purti has just said, if it had said nearly the same before. Otherwise empty."""
+        said = [line["text"] for line in self.transcript if line["role"] == "agent"][-_LINES_BACK:]
+        *before, last = [re.split(r"(?<=[.?!।])\s+", text) for text in said] or [[]]
+        for sentence in last:
+            if len(sentence.split()) < _WORDS_TO_REPEAT:
+                continue
+            for earlier in (one for line in before for one in line):
+                if SequenceMatcher(None, earlier, sentence, False).ratio() >= _NEARLY_THE_SAME_LINE:
+                    return sentence
+        return ""
 
     def latest_words(self) -> str:
         """What the elder said since Purti last spoke to them, or just before that."""
@@ -260,6 +277,61 @@ _CONSONANTS = dict(
         strict=True,
     )
 )
+
+
+# "PIN code" and a six digit PIN are part of an address. Long numbers are on bills too, so they only
+# count beside the word for a card.
+_CODE_WORDS = r"\b(?:otp|cvv|cvc|password|passcode)\b|ಒಟಿಪಿ|ಓಟಿಪಿ|ಸಿವಿವಿ|ओटीपी|सीवीवी|पासवर्ड"
+_PIN_WORDS = r"(?:\bpin\b|ಪಿನ್|पिन)(?!\s*-?\s*(?:code|ಕೋಡ್|कोड))"
+_CARD_WORDS = r"\b(?:card|aadhaar|aadhar|adhar)\b|ಕಾರ್ಡ್|ಆಧಾರ್|कार्ड|आधार"
+
+
+def _digits(least: int, most: int) -> str:
+    return rf"\d(?:[ ,.-]*\d){{{least - 1},{most - 1}}}(?![ ,.-]*\d)"
+
+
+_SECRETS = {
+    "PIN, OTP or password": re.compile(
+        rf"(?:{_CODE_WORDS})\D{{0,25}}{_digits(3, 8)}|{_PIN_WORDS}\D{{0,25}}{_digits(1, 5)}", re.I
+    ),
+    "card or Aadhaar number": re.compile(rf"(?:{_CARD_WORDS})\D{{0,30}}{_digits(11, 19)}", re.I),
+}
+
+
+# Sending money away, not the price of something they buy. Fraud always comes down to this.
+_SENDS_MONEY = re.compile(
+    r"\b(?:send|sent|transfer\w*|wire|deposit)\b.{0,40}(?:\bmoney\b|\brupees?\b|\bamount\b|₹|\brs\b|\d[\d,]{3,})"
+    r"|(?:\bmoney\b|\brupees?\b|\bamount\b|₹).{0,40}\b(?:send|sent|transfer\w*|wire|deposit)\b"
+    r"|\bgift cards?\b"
+    r"|(?:ಹಣ|ದುಡ್ಡು|ರೂಪಾಯಿ|ಅಮೌಂಟ್).{0,40}(?:ಕಳಿಸ|ಕಳುಹಿಸ|ವರ್ಗಾ|ಟ್ರಾನ್ಸ್|ಜಮಾ)"
+    r"|(?:पैसे|पैसा|रुपये|रुपए|रकम).{0,40}(?:भेज|ट्रांसफर|ट्रान्सफर|जमा)",
+    re.I,
+)
+
+
+def sends_money(call: Call) -> str:
+    """Whether the elder speaks of sending money: "now", "before" in the last sentences, or ""."""
+    said = [line["text"] for line in call.transcript if line["role"] == "elder"][-_LINES_BACK:]
+    found = [bool(_SENDS_MONEY.search(text)) for text in said]
+    if not any(found):
+        return ""
+    return "now" if not any(found[:-1]) else "before"
+
+
+def secret_in(text: str) -> str:
+    """What kind of secret is written out in a text, if any. No place ever needs one."""
+    return next((kind for kind, pattern in _SECRETS.items() if pattern.search(text)), "")
+
+
+def without_secrets(text: str) -> str:
+    """Elders read out PINs before anyone can stop them, so never keep the digits."""
+
+    def hide(match: re.Match) -> str:
+        return re.sub(r"\d", "•", match[0])
+
+    for pattern in _SECRETS.values():
+        text = pattern.sub(hide, text)
+    return text
 
 
 def was_said(quote: str, said: list[str]) -> bool:

@@ -261,6 +261,37 @@ Already known:
 {known}"""
 
 
+_OWN_NAME = """An elderly person in India talks to Purti, a voice assistant that has just asked \
+for their name. What you read comes from speech recognition.
+- elders_own_name: the name they give as their own, in English letters, without titles or other \
+words. Empty if they have not said it, or the name is somebody else's, such as a wife or a shop."""
+
+
+class _OwnName(BaseModel):
+    elders_own_name: str
+
+
+async def learn_name(call: Call, settings: Settings) -> None:
+    """The agent often says that it will remember a name, but does not do it, and says it again."""
+    said = [line["text"] for line in call.transcript if line["role"] == "elder"]
+    conversation = "\n".join(f"{line['role']}: {line['text']}" for line in call.transcript[-6:])
+    messages = [
+        {"role": "system", "content": _OWN_NAME},
+        {"role": "user", "content": conversation},
+    ]
+    try:
+        found = await chat_json(settings, messages, _OwnName)
+    except Exception as error:
+        logger.warning("Could not look for a name: %s", type(error).__name__)
+        return
+    name = as_name(found.elders_own_name)
+    if not name or not was_said(name, said) or await doubt_about_name(settings, name):
+        return
+    if call.elder_id and not call.name and not call.forget:
+        call.name = name
+        await call.store.update("elders", {"id": call.elder_id}, {"full_name": name})
+
+
 async def save_takeaways(call: Call, settings: Settings, known: str) -> None:
     """After a call, keep a summary and anything worth knowing next time."""
     spoke = any(line["role"] == "elder" for line in call.transcript)

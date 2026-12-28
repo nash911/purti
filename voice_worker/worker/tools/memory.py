@@ -126,6 +126,7 @@ def memory_tools(call: Call, settings: Settings) -> list[Tool]:
             },
             optional=("elder_agreed",),
             private=True,
+            silent=True,
         ),
         Tool(
             name="look_back",

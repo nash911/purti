@@ -35,6 +35,8 @@ class Tool:
     logged: bool = True  # Not needed for what the transcript already shows.
     once_per_turn: bool = False  # Models sometimes do the same thing twice in one go.
     ends_call: bool = False
+    # Changes nothing that Purti says, so it does not speak again if it already has.
+    silent: bool = False
     # Spoken when the tool succeeds, instead of letting the agent reply.
     then_say: dict[Language, str] | None = None
 
@@ -88,7 +90,8 @@ class Toolbox:
         }
         self._uses += 1
         if self._uses > MAX_TOOL_USES_PER_TURN and not tool.ends_call:
-            return {"error": "Enough tools for one turn. Answer now with what you have."}
+            stop = {"say": ""} if self._uses > 2 * MAX_TOOL_USES_PER_TURN else {}
+            return {"error": "Enough tools for one turn. Answer now with what you have."} | stop
         if problem := _problem_with(tool, arguments):
             return {"error": problem}
         if tool.once_per_turn:

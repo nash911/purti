@@ -33,6 +33,7 @@ from purti_shared.models import Language
 from purti_shared.sarvam_speech import speaker_for
 
 from .language import LanguageFollower, VoiceFollower
+from .numbers import speakable
 from .turns import TurnEnd, TurnStart
 
 # Saaras writes down each phrase after this much silence. `TurnEnd` decides when it is their turn
@@ -85,6 +86,7 @@ def build_tts(settings: Settings, audio: AudioFormat, language: Language) -> Sar
             voice=speaker_for(settings, language),
             pace=settings.tts_pace,
         ),
+        text_transforms=[("*", speakable)],
     )
 
 

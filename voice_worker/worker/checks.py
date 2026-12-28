@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 _SECONDS = 6
 _SECONDS_FOR_A_LINE = 3
+_SECONDS_WHILE_A_PLACE_WAITS = 1.5
 _TOKENS_FOR_A_LINE = 60
 _WORDS_THAT_SHOW_A_LANGUAGE = 4
 _TELLING_WORDS = 2
@@ -595,3 +596,124 @@ async def invented_detail(settings: Settings, call: Call) -> str:
     found = await _ask(settings, prompt, text, _Claim)
     wrong = found and found.numbers_are == "a_detail_that_nobody_gave"
     return found.what.strip() if wrong else ""
+
+
+_NEWS = """Purti, a voice assistant, phones places for an elderly person. Compare Purti's latest \
+words to the elder with what the place has really said so far.
+
+- main_sentence: one of Purti's sentences, in English, word for word. Take the one about what the \
+place, its people or a booking is, does or will do, if there is one. Otherwise the most important.
+- its_subject: who or what does or is something in that sentence, by its grammar.
+  - "i": Purti itself, as in "I will tell them to come early", "I have told them two chairs", "I \
+am phoning them" or "I could not reach them".
+  - "the_place_or_a_deal": the place, its people, or what they do, sell or arrange, as in "they \
+come at six", "they agreed", "the visit is booked", "it costs 80 rupees" or "they are open".
+  - "you": the elder, in a question, a choice or advice.
+  - "something_else": anything that has nothing to do with the place.
+- words_of_the_place: copy the words of the place that say the same. Empty if there are none.
+- place_said_it: "yes" if the place really said this, even in other words, or if it follows from \
+what was looked up, such as opening hours. "no" if the place has \
+said nothing, or nothing about it. "said_something_different" if the place gave another time, \
+price or condition, or only made an offer that Purti calls settled. A wish of the elder that was \
+passed on is not an answer of the place."""
+
+
+class _News(BaseModel):
+    main_sentence: str
+    its_subject: Literal["i", "the_place_or_a_deal", "you", "something_else"]
+    words_of_the_place: str
+    place_said_it: Literal["yes", "no", "said_something_different"]
+
+
+async def invented_news(settings: Settings, said: str, from_place: str) -> str:
+    """What Purti has just reported from a place that never said it. Otherwise empty."""
+    text = f"The place has said:\n{from_place or 'Nothing yet.'}\n\nPurti to the elder: {said}"
+    found = await _ask(settings, _NEWS, text, _News)
+    if found is None or found.place_said_it == "yes":
+        return ""
+    # A question gives the elder the chance to correct it.
+    news = found.its_subject == "the_place_or_a_deal" and "?" not in said
+    return found.main_sentence.strip() if news else ""
+
+
+_TO_A_PLACE = """Purti, a voice assistant, is on the phone with a place for an elderly person, who \
+is not on this line and cannot be connected to it. Check what Purti is about to say.
+
+- what_it_does: what these words do.
+  - "orders_or_agrees": they order, book, accept or confirm something for the elder, or give the \
+details for it after the place named its price, also when a question follows.
+  - "refuses_or_bargains": they say that something does not suit the elder, is too much, or ask \
+for a better price or time.
+  - "only_asks_or_tells": they ask what is possible, tell what the elder is looking for, repeat \
+what was said to check it, or ask to hold.
+- condition: the price, payment or condition that the place itself has named for it, in a few \
+words. Only the newest one, if it has changed. Empty if the place has named none. What the elder \
+asked for is not a condition.
+- elder_accepts_condition: "yes" only if the elder's own words below accept that price or \
+condition, or a limit they gave allows it. Choosing a size, day or time is not accepting a price. \
+"no" if they have not said anything about it. "there_is_none" if condition is empty.
+- promises: "that_the_elder_will_speak_here" if Purti offers or says that the elder comes to this \
+line, is beside Purti, or is being connected. Otherwise "nothing_like_that"."""
+
+
+class _ToAPlace(BaseModel):
+    what_it_does: Literal["orders_or_agrees", "refuses_or_bargains", "only_asks_or_tells"]
+    condition: str
+    elder_accepts_condition: Literal["yes", "no", "there_is_none"]
+    promises: Literal["that_the_elder_will_speak_here", "nothing_like_that"]
+
+
+_LONG_NUMBER = 6  # Digits. Only phone numbers and the like are this long.
+_LOWEST_PRICE = 20
+_HIGHEST_PRICE = 1_000_000
+
+
+async def problem_with_words(
+    settings: Settings, words: str, known: str, line: str, sources: list[str]
+) -> tuple[str, str]:
+    """What is wrong with what Purti is about to tell a place, as a kind and advice, if anything.
+
+    `known` is what the elder wants and has said, `line` what was said on this line, and `sources`
+    everything that a number can come from.
+    """
+    unknown = numbers_without_source(words, sources)
+    if long := [number for number in unknown if len(number) >= _LONG_NUMBER]:
+        return "number", (
+            f"The elder never gave you the number {long[0]}. Get it with ask_elder, or say that "
+            "you do not have it."
+        )
+    text = f"{known}\n\nOn the phone with the place:\n{line}\n\nPurti is about to say: {words}"
+    try:
+        async with asyncio.timeout(_SECONDS_WHILE_A_PLACE_WAITS):
+            found = await _ask(settings, _TO_A_PLACE, text, _ToAPlace)
+    except TimeoutError:
+        found = None
+    if found is None:
+        return "", ""
+    if found.promises == "that_the_elder_will_speak_here":
+        return "line", (
+            "The elder is on another line and cannot be connected to this one. Say so, and ask "
+            "how they can do it themselves."
+        )
+    if found.what_it_does == "orders_or_agrees" and (condition := found.condition.strip()):
+        elder_knows = _knows_price(condition, known, found.elder_accepts_condition == "yes")
+        if not elder_knows:
+            return "price", (
+                f"The elder has not accepted this yet: {condition}. Get their yes with ask_elder "
+                "before you agree to it."
+            )
+    return "", ""
+
+
+def _knows_price(condition: str, known: str, accepted: bool) -> bool:
+    """The model takes the choice of a size for a yes to its price, so see if it came up."""
+
+    def prices(text: str) -> set[int]:
+        numbers = map(int, _numbers_in(text))
+        return {number for number in numbers if _LOWEST_PRICE <= number <= _HIGHEST_PRICE}
+
+    asked, heard = prices(condition), prices(known)
+    if not accepted or not asked:
+        return accepted
+    # They named it themselves, were asked about it, or gave a limit that allows it.
+    return asked <= heard or max(heard, default=0) >= max(asked)

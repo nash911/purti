@@ -42,6 +42,7 @@ _MAX_QUESTIONS = 8
 _REDIAL_SECONDS = 2
 _TRIES = 2  # In a row, when nobody can be heard.
 _LONGEST_GOODBYE_SECONDS = 20
+_FACTS_AT_HAND = 8
 _INDIA = ZoneInfo("Asia/Kolkata")
 _UNREACHABLE = ("busy", "no_answer", "failed", "completed")
 
@@ -116,6 +117,8 @@ class OutboundCall:
     gave_up_at: float | None = None  # When the elder went quiet, until they speak again.
     second_looks: set[str] = field(default_factory=set)  # Doubts already raised before hanging up.
     unwanted: bool = False  # The elder has changed their mind about this call.
+    # The place does not know yet what the elder wants, or what they have just answered.
+    place_must_hear: bool = True
     elder_has_spoken: bool = False  # Whether anything from the elder reached this call.
 
     @property
@@ -296,6 +299,30 @@ class OutboundCalls:
             "on top of the others."
         )
 
+    def not_settled(self, parent: Call) -> str:
+        """The agent has mistaken what the elder wants for what the place agreed to."""
+        current = self._current(parent)
+        if current is None or current.outcome.done() or current.unwanted:
+            return ""
+        return (
+            f" {current.errand.who} has not agreed to anything yet. What the elder wants is only a "
+            "wish until an [Update] says how the call ended, so never say that something is "
+            "booked, fixed or agreed."
+        )
+
+    def heard_from_places(self, parent: Call) -> str | None:
+        """What Purti knows from the places it phoned or looked up. None if it phoned nobody."""
+        current = self._current(parent)
+        if current is None and parent.id not in self._last:
+            return None
+        line = current.line.transcript if current and current.line else []
+        said = [entry["text"] for entry in line if entry["role"] == "third_party"]
+        result = self._results.get(parent.id, "")
+        looked_up = parent.facts[-_FACTS_AT_HAND:]
+        return "\n".join(
+            ["Looked up, and true as well:", *looked_up, "On the phone:", result, *said]
+        )
+
     def busy(self, parent: Call) -> bool:
         """Whether a phone call for this elder is going on or about to start."""
         current = self._current(parent)
@@ -363,13 +390,12 @@ class OutboundCalls:
 
     def _pass_on(self, outbound: OutboundCall, message: str) -> dict:
         outbound.stop_waiting()
-        outbound.elder_has_spoken = True
+        outbound.elder_has_spoken = outbound.place_must_hear = True
         outbound.gave_up_at = None
         self._send(
             outbound,
-            f"The elder says: {message}\nTell {outbound.errand.who} what they need from this, "
-            "and carry on. If it does not answer everything they asked for, get the rest with "
-            "ask_elder.",
+            f"The elder says: {message}\nNow use speak to tell {outbound.errand.who} what they "
+            "need from this, and carry on.",
         )
         return {
             "status": "passed on",

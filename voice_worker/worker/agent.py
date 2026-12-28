@@ -34,9 +34,13 @@ class LiteLLMService(OpenAILLMService):
         reminder: Callable[[], str] | None = None,
         has_time_to_think: Callable[[], bool] = lambda: False,
         papers: Callable[[], str] = lambda: "",
+        always_use_a_tool: bool = False,
     ):
         """`reminder` is added to every request, after the conversation, and never saved.
         `papers` is added to the prompt, and can grow during the call.
+
+        With `always_use_a_tool` even speaking is a tool, so that code can check every sentence.
+        Left the choice, the model often just talks, and then makes up what it does not know.
 
         Thinking makes a reply start seconds later, so it needs a moment when nobody is waiting.
         """
@@ -52,6 +56,7 @@ class LiteLLMService(OpenAILLMService):
         self._reminder = reminder
         self._has_time_to_think = has_time_to_think
         self._papers = papers
+        self._always_use_a_tool = always_use_a_tool
         self._replies_underway = 0
         self._replied_at = -_SECONDS_UNTIL_HEARD
 
@@ -80,6 +85,8 @@ class LiteLLMService(OpenAILLMService):
             for key, value in params.items()
             if key != "messages" and value and not isinstance(value, NotGiven)
         }
+        if self._always_use_a_tool and "tools" in options:
+            options["tool_choice"] = "required"
         messages = params["messages"]
         settings = self._purti_settings if self._has_time_to_think() else self._quick_settings
         if self._reminder:
@@ -99,6 +106,26 @@ def with_reminder(messages: list[dict[str, Any]], reminder: str) -> list[dict[st
     return messages
 
 
+def _one_tool_call_each(chunk: ChatCompletionChunk) -> list[ChatCompletionChunk]:
+    """Sarvam can send a tool's name and the start of its arguments together, in two pieces.
+
+    Pipecat reads only the first piece of a chunk, so the arguments would be cut off.
+    """
+    calls = chunk.choices[0].delta.tool_calls if chunk.choices else None
+    if not calls or len(calls) == 1:
+        return [chunk]
+    parts = []
+    for number, call in enumerate(calls):
+        part = chunk.model_copy(deep=True)
+        part.choices[0].delta.tool_calls = [call]
+        if number:
+            part.choices[0].delta.content = None
+        if number < len(calls) - 1:
+            part.choices[0].finish_reason = None
+        parts.append(part)
+    return parts
+
+
 async def _chunks(ask: Callable[[], Awaitable[Any]]) -> AsyncIterator[ChatCompletionChunk]:
     """Convert LiteLLM's stream to the types Pipecat expects from OpenAI.
 
@@ -114,7 +141,8 @@ async def _chunks(ask: Callable[[], Awaitable[Any]]) -> AsyncIterator[ChatComple
                     (choice.delta.content or "").strip() or choice.delta.tool_calls
                     for choice in converted.choices
                 )
-                yield converted
+                for part in _one_tool_call_each(converted):
+                    yield part
         finally:
             # Ends the request early when the elder interrupts.
             if close := getattr(stream, "aclose", None):

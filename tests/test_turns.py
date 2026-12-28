@@ -4,6 +4,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+from openai.types.chat import ChatCompletionChunk
 from pipecat.audio.turn.base_turn_analyzer import EndOfTurnState
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
@@ -12,6 +13,8 @@ from pipecat.frames.frames import (
     VADUserStoppedSpeakingFrame,
 )
 
+from worker.agent import _one_tool_call_each
+from worker.numbers import speakable
 from worker.turns import TurnEnd, TurnStart, is_hum
 
 STARTS, STOPS = VADUserStartedSpeakingFrame(start_secs=0.2), VADUserStoppedSpeakingFrame()
@@ -166,3 +169,44 @@ def test_hums(text):
 @pytest.mark.parametrize("text", ["ಹೂಂ", "हूँ", "Haan", "Yes", "No", "ಆಯ್ತು", "", "Ok"])
 def test_answers_are_not_hums(text):
     assert not is_hum(text)
+
+
+def test_every_piece_of_a_tool_call_is_read():
+    pieces = [
+        {"index": 0, "id": "c1", "type": "function", "function": {"name": "speak"}},
+        {"index": 0, "function": {"arguments": '{"'}},
+    ]
+    delta = {"role": "assistant", "content": None, "tool_calls": pieces}
+    chunk = ChatCompletionChunk.model_validate(
+        {"id": "1", "created": 0, "model": "m", "object": "chat.completion.chunk"}
+        | {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+    )
+    calls = [part.choices[0].delta.tool_calls for part in _one_tool_call_each(chunk)]
+    assert [len(one) for one in calls] == [1, 1]
+    assert calls[0][0].function.name == "speak" and calls[1][0].function.arguments == '{"'
+
+
+@pytest.mark.parametrize(
+    ("text", "spoken"),
+    [
+        ("ಇದು 650 ರೂಪಾಯಿ.", "ಇದು ಆರುನೂರ ಐವತ್ತು ರೂಪಾಯಿ."),
+        ("ಒಟ್ಟು 2,350", "ಒಟ್ಟು 2 ಸಾವಿರದ ಮುನ್ನೂರ ಐವತ್ತು"),
+        ("ಒಟ್ಟು 1,10,250.", "ಒಟ್ಟು 1 ಲಕ್ಷದ 10 ಸಾವಿರದ ಇನ್ನೂರ ಐವತ್ತು."),
+    ],
+)
+async def test_kannada_amounts_are_spoken_in_full(text, spoken):
+    assert await speakable(text) == spoken
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "It costs 650 rupees",
+        "ಫೋನ್ 9876543210",
+        "ಸಮಯ 4:50, ದಿನ 28/12/2026",
+        "ಒಟ್ಟು 1050, 657, 50, 600 ಮತ್ತು 12.650",
+        "ರೈಲು KA-650",
+    ],
+)
+async def test_everything_else_is_left_to_the_voice(text):
+    assert await speakable(text) == text

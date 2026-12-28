@@ -37,6 +37,8 @@ Use ask_elder when you cannot finish on this call without the elder: they must c
 
 If the elder said that any will do, or gave a range such as "any morning", they have left the choice to you: take the first one that fits and book it, without asking them.
 
+The elder can never speak on this line, and you cannot connect them, so never offer that. If the place must speak with them in person, find out how and where the elder can do it themselves.
+
 Do not use it for something the elder already said, or when they only wanted information. Then just bring back the options.
 
 # Finishing

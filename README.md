@@ -35,6 +35,7 @@ Browser and phone calls run through the same pipeline: caller → Saaras → Sar
 
 - **Pauses:** a small local model listens to how a sentence ends. Purti waits 1 second after one that sounds finished, and 2 after one that does not.
 - **Early replies:** Purti prepares its reply during the pause, and drops it if the caller carries on.
+- **Numbers:** Bulbul v4 drops round tens after a hundred when it reads digits in Kannada (650 is spoken as "six hundred"), so `voice_worker/worker/numbers.py` writes those out as words for the voice.
 - **Language:** a quick check notices when the caller changes language, and tells Saaras which one to listen for. This is more accurate than automatic detection, which often took short Kannada and Hindi sentences for English.
 - **Thinking:** the model reasons at length only while nobody is waiting, such as after a phone call has ended.
 - **Interruptions:** words stop Purti, but a cough or a "hmm" does not.
@@ -67,6 +68,8 @@ Browser and phone calls run through the same pipeline: caller → Saaras → Sar
 - **After a search:** is each page really about what the caller asked for? Others are left out. If only the spelling or the road differs, Purti asks whether that is the place they mean, because names are easily misheard. If the quick search is not enough, a more thorough one follows.
 - **Before phoning, or telling a place something:** Purti has to quote the caller's own words, and code checks that they were really said on this call. So an old wish does not lead to a call, and an old joke does not reach a clinic as a fact.
 - **Before phoning a place:** what will the person who answers ask for? Whatever is not known yet, Purti asks the caller in one go, so that the place does not have to wait.
+- **On the phone with a place:** Purti can only speak through a tool, so code sees every sentence first. It stops a phone number that nobody gave, a price the caller has not accepted, and any PIN, OTP, card or Aadhaar number.
+- **When money is to be sent:** Purti first finds out who it is for and why, because scams arrive as a hurried wish.
 - **After each reply:** did Purti say it is doing something without doing it, or give a time, distance or price that no source contains? Then it is told to act, or to check and correct itself.
 - **Before looking up a place:** did the caller really name it, or is it a person's name or a guess? Then Purti asks.
 - **Before hanging up on a place:** is a question still open, or did they give a time, date or amount that cannot exist? Then Purti clears it up first, or tells the caller that it is uncertain.

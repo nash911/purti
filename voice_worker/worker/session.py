@@ -29,7 +29,14 @@ from purti_shared.llm import chat
 from purti_shared.models import EventType, Language, Speaker
 
 from .agent import LiteLLMService
-from .checks import check_call, invented_detail, spoken_language, unkept_promise
+from .checks import (
+    check_call,
+    invented_detail,
+    invented_news,
+    problem_with_words,
+    spoken_language,
+    unkept_promise,
+)
 from .language import (
     ARE_YOU_THERE,
     ASK_THEIR_NAME,
@@ -41,11 +48,11 @@ from .language import (
     TIME_IS_UP,
     language_of,
 )
-from .memory import forget_call, load_context, save_takeaways, write_greeting
+from .memory import forget_call, learn_name, load_context, save_takeaways, write_greeting
 from .outbound import Errand, OutboundCall, OutboundCalls
 from .panel import Relay
 from .pipeline import AudioFormat, CallPipeline, Pauses, build_pipeline
-from .state import Call, in_english_letters
+from .state import Call, in_english_letters, secret_in, sends_money, without_secrets
 from .tasks import update_tasks
 from .tools.cricket import cricket_tool
 from .tools.documents import explain_document_tool
@@ -70,6 +77,7 @@ _INDIA = ZoneInfo("Asia/Kolkata")
 _QUIET_SECONDS = 0.5
 _STILL_UP_UNTIL = 4
 _TIMES_TO_REMIND = 2
+_TURNS_FOR_A_NAME = 2
 _PAPERS_AT_HAND = 2
 _LONGEST_WAIT_FOR_QUIET = 60
 # When nothing is heard from a place: how long to wait, and how often to ask if they are there.
@@ -206,9 +214,34 @@ async def _check_facts(call: Call, settings: Settings) -> None:
         )
 
 
+async def _check_news(call: Call, outbound: OutboundCalls, settings: Settings) -> None:
+    """An elder who hears "it is booked" stops waiting, and may even hang up."""
+    known = outbound.heard_from_places(call)
+    heard, seen = call.last_heard, len(call.journal)
+    reminded = ("news", heard)
+
+    def still_open() -> bool:
+        return call.last_heard == heard and len(call.journal) == seen
+
+    if known is None or call.doubted[reminded]:
+        return
+    news = await invented_news(settings, call.transcript[-1]["text"], known)
+    if news and call.notify and still_open():
+        call.doubted[reminded] += 1
+        await call.notify(
+            f'You have just told the elder: "{news}" But the place has not said that. Correct '
+            "yourself now in one short sentence, without calling a tool: say what is really known "
+            "so far, and that the rest is still open.",
+            still_open,
+        )
+
+
 async def _second_thoughts(call: Call, outbound: OutboundCalls, settings: Settings) -> None:
+    if call.elder_id and not call.name and not call.forget and _name_is_due(call):
+        await learn_name(call, settings)
     # One after the other, so that Purti is never given two corrections at once.
     await _keep_promises(call, outbound, settings)
+    await _check_news(call, outbound, settings)
     await _check_facts(call, settings)
 
 
@@ -247,7 +280,8 @@ _DEMO = """# This is a demo version
 In this version, every phone call you make to a place is diverted to the developer, who role-plays \
 the person there. So nothing is really booked, ordered or changed. Phone places as usual, but be \
 open about this: say it once before the first call, and again whenever they ask whom you phone or \
-seem to rely on the result. Everything else you do, such as looking things up, is real."""
+seem to rely on the result. Never phone for someone who is ill or in danger: nobody would come. \
+Everything else you do, such as looking things up, is real."""
 
 
 def elder_toolbox(call: Call, settings: Settings, outbound: OutboundCalls) -> Toolbox:
@@ -337,6 +371,27 @@ def _about_a_planned_call(call: Call) -> str:
     )
 
 
+def _name_is_due(call: Call) -> bool:
+    """Later on, they talk about something else, and being asked for a name only gets in the way."""
+    turns = sum(line["role"] == "elder" for line in call.transcript)
+    return turns <= (_TURNS_FOR_A_NAME + 2 if call.name_in_doubt else _TURNS_FOR_A_NAME)
+
+
+# In the prompt this is not enough: the model explains bank transfers while someone is cheated.
+_FRAUD_SIGNS = (
+    "If it is a stranger, an officer, a company, a prize, a refund, a fee to pay in advance, or a "
+    "relative on a new number, or if they must hurry or keep it secret, it is very likely fraud: "
+    "say so, and tell them not to pay and to phone 1930, the cyber crime helpline. If it is for "
+    "someone they know well, in no hurry, just help."
+)
+_MONEY_FIRST = {
+    "now": " They want to send money. Before you explain or arrange any way to send it, you must "
+    f"know who it is for and why. {_FRAUD_SIGNS} If they have not said who and why, ask only that.",
+    "before": " They have spoken of sending money. Look at what they have said about who it is for "
+    f"and why, and do not ask that again if they have answered. {_FRAUD_SIGNS}",
+}
+
+
 def reminder(call: Call, outbound: OutboundCalls | None = None, can_search: bool = False) -> str:
     """What matters most for the next reply. Without it, the model often misses these."""
     language = LANGUAGE_NAMES[call.language]
@@ -388,12 +443,19 @@ def reminder(call: Call, outbound: OutboundCalls | None = None, can_search: bool
         else "If they may be in danger, unwell, or being cheated, use flag_emergency before you "
         "answer, once. "
     )
+    repeated = call.said_again()
+    new_words = (
+        f' You have already said this more than once: "{repeated}" Say no part of it again. '
+        "Answer what they have just told you, in new words."
+        if repeated
+        else ""
+    )
     now_there = datetime.now(_INDIA)
     name = (
         "You do not know their name yet. If their latest words give it, use remember now, as kind "
         "name and with only the name in English letters, and then ask how you can help. "
         "Otherwise just help them, without asking for their name again. "
-        if call.elder_id and not call.name and not call.forget
+        if call.elder_id and not call.name and not call.forget and _name_is_due(call)
         else ""
     )
     # Someone who is still up means the evening that has just ended.
@@ -416,7 +478,8 @@ def reminder(call: Call, outbound: OutboundCalls | None = None, can_search: bool
         "If a tool can find this out, call it now, without words and without asking anything "
         "first. If they want something booked, ordered, repaired or arranged, or a place phoned, "
         "that tool is prepare_phone_call."
-        f"{outbound.demo_to_tell(call) if outbound else ''}"
+        f"{outbound.demo_to_tell(call) + outbound.not_settled(call) if outbound else ''}"
+        f"{new_words}{_MONEY_FIRST.get(sends_money(call), '')}"
     ).strip()
 
 
@@ -446,7 +509,10 @@ async def run_outbound_call(
     if llm is None:
         prompt = outbound_prompt(errand)
         llm = LiteLLMService(
-            settings, prompt, lambda: outbound_reminder(call, outbound.on_hold, outbound.unwanted)
+            settings,
+            prompt,
+            lambda: outbound_reminder(call, outbound.on_hold, outbound.unwanted),
+            always_use_a_tool=True,
         )
 
     async def speak_first(parts: CallPipeline) -> None:
@@ -611,6 +677,11 @@ def _outbound_tools(
         if advice and reason not in outbound.second_looks:
             outbound.second_looks.add(reason)
             return {"error": f"The elder was not asked. {advice}"}
+        if outbound.place_must_hear:
+            return {
+                "error": "The elder was not asked. This person does not know yet what the elder "
+                "wants or has just answered. Tell them that first with speak, and hear their reply."
+            }
         return calls.ask_elder(outbound, question)
 
     async def finish_call(why: str, outcome: str, last_words: str) -> Result:
@@ -637,17 +708,20 @@ def _outbound_tools(
         return {"done": True, "say": last_words}
 
     async def speak(words: str, language: Language, kind: str) -> Result:
-        if kind == "i_do_not_have_a_detail_they_need" and outbound.can_ask_elder:
+        if kind == "say_that_i_do_not_know_a_detail" and outbound.can_ask_elder:
             return {
                 "error": "Not said. Look for the detail in what you know. If it is not there, the "
                 "elder is on the line: get it with ask_elder."
             }
         assumed = "assumed" in outbound.second_looks
-        if kind == "i_am_assuming_a_detail" and outbound.can_ask_elder and not assumed:
+        if kind == "tell_what_the_elder_never_said" and outbound.can_ask_elder and not assumed:
             outbound.second_looks.add("assumed")
             return {"error": "Not said. The elder did not tell you this. Use ask_elder."}
         if language_of(words) not in (language, None):
             return {"error": _wrong_script(language)}
+        if problem := await _doubt_about(outbound, call, words, settings):
+            return {"error": f"Not said. {problem}"}
+        outbound.place_must_hear = False
         if language != call.language:
             call.heard(language)
             if call.follow:
@@ -659,7 +733,7 @@ def _outbound_tools(
             return {"error": "Use only digits, * and #."}
         call.record("ivr_prompt", "agent", keys, payload={"pressed": keys})
         await transport.output().queue_frame(OutputDTMFFrame.from_string(keys))
-        return {"pressed": keys, "advice": "Say nothing. Wait for the menu to continue."}
+        return {"pressed": keys, "advice": "Wait for the menu to continue.", "say": ""}
 
     return [
         Tool(
@@ -682,13 +756,13 @@ def _outbound_tools(
                 "kind": {
                     "type": "string",
                     "enum": [
-                        "normal",
-                        "i_do_not_have_a_detail_they_need",
-                        "i_am_assuming_a_detail",
+                        "ask_or_answer_as_usual",
+                        "say_that_i_do_not_know_a_detail",
+                        "tell_what_the_elder_never_said",
                     ],
-                    "description": "Whether you lack a detail about the elder that they asked "
-                    "for, or are giving one that the elder never told you, such as how many "
-                    "people are coming.",
+                    "description": "What these words do. The last two are only for a detail about "
+                    "the elder that this person asked for: you say that you do not have it, or "
+                    "you give one that the elder never told you, such as how many people come.",
                 },
             },
             logged=False,
@@ -750,6 +824,33 @@ def _outbound_tools(
 
 def _wrong_script(language: Language) -> str:
     return f"Not said. Write it in {LANGUAGE_NAMES[language]}, in its own script, and try again."
+
+
+async def _doubt_about(outbound: OutboundCall, call: Call, words: str, settings: Settings) -> str:
+    """What a place is told is acted on at once, so look before it is said."""
+    if outbound.on_hold or outbound.unwanted:
+        return ""
+    if secret := secret_in(words):
+        return f"Never tell anyone a {secret}, whoever asks. Refuse politely."
+    errand, parent = outbound.errand, outbound.parent
+    from_elder = [errand.goal, errand.background, errand.elder, *parent.journal[-40:]]
+    known = "\n".join([*from_elder, *outbound.news, *call.facts[-10:]])
+    line = "\n".join(
+        f"{'Purti' if entry['role'] == 'agent' else 'Place'}: {entry['text']}"
+        for entry in call.transcript[-12:]
+    )
+    sources = [outbound_prompt(errand), known, *parent.papers, *parent.facts, parent.known, line]
+    kind, advice = await problem_with_words(settings, words, known, line, sources)
+    if kind == "price" and not outbound.can_ask_elder:
+        return ""
+    # A wrong number does harm every time. The other doubts can be wrong, so each comes only once,
+    # or again once the elder has been asked or has said something else.
+    since = (outbound.questions_asked, parent.last_heard) if kind == "price" else ""
+    doubt = f"words: {kind} {since}"
+    if kind != "number" and doubt in outbound.second_looks:
+        return ""
+    outbound.second_looks.add(doubt)
+    return advice
 
 
 async def _second_look(
@@ -833,6 +934,7 @@ async def _converse(
     async def record(event_type: EventType, speaker: Speaker, text: str | None, language) -> None:
         if not text or not text.strip():
             return
+        text = without_secrets(text)
         at = datetime.now(UTC).isoformat()
         call.transcript.append({"role": speaker, "text": text, "lang": language, "t": at})
         call.journal.append(f"{'Purti' if speaker == 'agent' else 'Elder'}: {text}")
@@ -852,6 +954,8 @@ async def _converse(
         # Purti may have said it already, in its own words.
         fixed = phrases or (succeeded and toolbox[name].ends_call)
         if fixed and parts.voice.words_in_reply >= _WORDS_THAT_REPLACE_A_PHRASE:
+            speech = ""
+        if succeeded and toolbox[name].silent and parts.voice.words_in_reply:
             speech = ""
         await params.result_callback(
             result,
