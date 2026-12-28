@@ -16,6 +16,7 @@ from purti_shared.documents import LANGUAGE_NAMES
 from purti_shared.llm import chat, chat_json
 from purti_shared.models import Language
 
+from .checks import doubt_about_name
 from .state import Call, was_said
 
 logger = logging.getLogger(__name__)
@@ -240,7 +241,13 @@ async def save_takeaways(call: Call, settings: Settings, known: str) -> None:
     # Purti is asked to save the name during the call. This catches the times when it did not.
     name = as_name(takeaways.elders_own_name)
     said = [line["text"] for line in call.transcript if line["role"] == "elder"]
-    if name and not call.name and was_said(name, said):
+    if (
+        name
+        and not call.name
+        and was_said(name, said)
+        and not await doubt_about_name(settings, name)
+        and not call.forget
+    ):
         await call.store.update("elders", {"id": call.elder_id}, {"full_name": name})
     topics = [
         topic

@@ -270,6 +270,57 @@ async def _ask[T: BaseModel](
         return None
 
 
+_NAME_HEARD = """An elderly person in India told a voice assistant their name on the phone, and \
+speech recognition wrote it down. It often gets names wrong, and then writes something nobody is \
+called.
+
+- usual_spelling: the real name this most resembles, in its usual spelling.
+- is_it_a_name: a_name_people_have if people anywhere are really called this, in any spelling and \
+any script, also old-fashioned, village or foreign names. a_garbled_name if it only resembles \
+one. not_a_name if it is an ordinary word, a greeting or a town."""
+_SAME_NAME = 0.88  # Real names in unusual spellings are above this, and garbled ones below it.
+
+
+class _NameHeard(BaseModel):
+    usual_spelling: str
+    is_it_a_name: Literal["a_name_people_have", "a_garbled_name", "not_a_name"]
+
+
+async def doubt_about_name(settings: Settings, name: str) -> Literal["", "garbled", "no name"]:
+    """Whether a name was probably misheard. Empty if it is fine, or if this cannot be checked.
+
+    The model calls most garbled names real, but then spells the real one differently.
+    """
+    found = await _ask(settings, _NAME_HEARD, name, _NameHeard)
+    if found is None:
+        return ""
+    if found.is_it_a_name == "not_a_name":
+        return "no name"
+    if found.is_it_a_name == "a_garbled_name" or not sounds_alike(name, found.usual_spelling):
+        return "garbled"
+    return ""
+
+
+def sounds_alike(name: str, other: str) -> bool:
+    """Compares names across scripts, and whichever way the same sounds are spelt."""
+    one, two = _as_it_sounds(name), _as_it_sounds(other)
+    return SequenceMatcher(None, one, two, False).ratio() >= _SAME_NAME
+
+
+_SAME_SOUND = {
+    "ee": "i", "oo": "u", "ou": "au", "ow": "au", "w": "v", "ph": "f", "sh": "s", "ck": "k",
+    "c": "k", "q": "k", "z": "s",
+}  # fmt: skip
+
+
+def _as_it_sounds(name: str) -> str:
+    letters = re.sub(r"[^a-z]", "", in_english_letters(name).lower())
+    for spelling, sound in _SAME_SOUND.items():
+        letters = letters.replace(spelling, sound)
+    letters = re.sub(r"(?<=[bdgjkptv])h", "", letters)
+    return re.sub(r"(.)\1+", r"\1", letters)
+
+
 async def check_pages(
     settings: Settings,
     looking_for: str,

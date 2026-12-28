@@ -160,6 +160,7 @@ async def run_elder_call(
         if clock:
             clock.cancel()
         outbound.end_all_for(call)
+        call.over = True
     await save_takeaways(call, settings, known)
 
 
@@ -254,7 +255,7 @@ def elder_toolbox(call: Call, settings: Settings, outbound: OutboundCalls) -> To
         weather_tool(call, settings),
         explain_document_tool(call, settings),
         *phone_call_tools(call, outbound, settings),
-        *memory_tools(call),
+        *memory_tools(call, settings),
         emergency_tool(call, settings),
         hang_up_tool(call, outbound),
     ]

@@ -32,7 +32,13 @@ from .pipeline import BROWSER_AUDIO, PHONE_AUDIO
 from .recordings import Recorder, Recordings
 from .session import run_elder_call, run_outbound_call
 from .state import Call
-from .visitors import SESSION_ID, calls_of, visitor_of
+from .visitors import (
+    SESSION_ID,
+    calls_of,
+    end_browser_calls,
+    is_on_the_phone,
+    visitor_of,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -43,6 +49,8 @@ _NAME_SECONDS = 3
 # WebSocket close codes
 _REJECTED = 1008
 _BUSY = 1013
+_ON_THE_PHONE = 4001
+_TALKING_ELSEWHERE = 4002
 
 
 @router.get("/visitors/{session_id}")
@@ -121,6 +129,9 @@ async def browser_call(websocket: WebSocket, session_id: str, language: str = "k
         if not available:
             return
         name = await _typed_name(websocket)
+        if is_on_the_phone(websocket.app.state, session_id):
+            await _close(websocket, _ON_THE_PHONE)
+            return
         call = Call(
             id=str(uuid4()),
             session_id=session_id,
@@ -128,6 +139,7 @@ async def browser_call(websocket: WebSocket, session_id: str, language: str = "k
             store=store,
             elder_id=await visitor_elder(store, settings, session_id, name),
             panels=websocket.app.state.panels,
+            move_away=partial(_close, websocket, _TALKING_ELSEWHERE),
         )
         await store.insert(
             "calls",
@@ -146,6 +158,7 @@ async def browser_call(websocket: WebSocket, session_id: str, language: str = "k
             call.delete_recordings = partial(recordings.delete_all, call.elder_id)
             recorder = Recorder(call, recordings) if settings.record_calls else None
         state.elder_calls[call.id] = call
+        await end_browser_calls(state, call)
         try:
             await run_elder_call(
                 call, transport, BROWSER_AUDIO, settings, state.outbound, recorder=recorder
@@ -223,8 +236,11 @@ async def phone_call(websocket: WebSocket, call_id: UUID) -> None:
             if recordings := state.recordings:
                 call.delete_recordings = partial(recordings.delete_all, call.elder_id)
         else:
-            serializer.keypad = Keypad(call, state.link_codes)
+            serializer.keypad = Keypad(
+                call, state.link_codes, partial(end_browser_calls, state, call)
+            )
         state.elder_calls[call.id] = call
+        await end_browser_calls(state, call)
         try:
             await run_elder_call(call, transport, PHONE_AUDIO, settings, outbound)
         finally:

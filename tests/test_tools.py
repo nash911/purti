@@ -2,6 +2,7 @@ import asyncio
 import json
 import time
 from datetime import datetime
+from functools import partial
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -571,6 +572,47 @@ async def test_purti_saves_the_name_only_until_it_is_known(call, settings, outbo
     toolbox = elder_toolbox(call, settings, outbound)
     await toolbox.execute("remember", {"content": "Demo Person", "kind": "name"})
     assert "do not know their name" not in reminder(call)
+
+
+def a_name_check(monkeypatch, usual_spelling, label="a_name_people_have"):
+    async def ask(_settings, _prompt, _name, model):
+        return model(usual_spelling=usual_spelling, is_it_a_name=label)
+
+    monkeypatch.setattr("worker.checks._ask", ask)
+
+
+async def test_a_misheard_name_is_asked_for_once_more(call, settings, outbound, monkeypatch):
+    call.name = ""
+    remember = partial(elder_toolbox(call, settings, outbound).execute, "remember")
+    a_name_check(monkeypatch, "Ramachandra")
+    asked = await remember({"content": "Rhumsjandr", "kind": "name"})
+    assert "once more" in asked["error"] and call.name == ""
+    asked = await remember({"content": "Rumjhand", "kind": "name"})
+    assert "do not ask for it again" in asked["error"] and call.name == ""
+    assert "saved" in await remember({"content": "Rumjhand", "kind": "name"})  # So it is right.
+    assert call.name == "Rumjhand"
+
+
+async def test_a_word_is_not_saved_as_a_name(call, settings, outbound, monkeypatch):
+    call.name = ""
+    a_name_check(monkeypatch, "Testing", "not_a_name")
+    remember = partial(elder_toolbox(call, settings, outbound).execute, "remember")
+    assert "not a name" in (await remember({"content": "Testing", "kind": "name"}))["error"]
+    assert call.name == ""
+
+
+@pytest.mark.parametrize(
+    ("heard", "usual", "alike"),
+    [
+        ("ಶಾರದಮ್ಮ", "Sharadamma", True),
+        ("Sreenivasa Rao", "Srinivasa Rao", True),
+        ("Koushik", "Kaushik", True),
+        ("Veegnash", "Vignesh", False),
+        ("Rhumsjandr", "Ramachandra", False),
+    ],
+)
+def test_names_are_compared_by_their_sound(heard, usual, alike):
+    assert checks.sounds_alike(heard, usual) is alike
 
 
 @pytest.mark.parametrize(("found", "kept"), [("Test Person", "Test Person"), ("Someone", "")])

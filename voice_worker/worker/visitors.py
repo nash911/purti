@@ -22,6 +22,17 @@ def calls_of(state: State, elder_id: str) -> list[Call]:
     return [call for call in state.elder_calls.values() if call.elder_id == elder_id]
 
 
+def is_on_the_phone(state: State, session_id: str) -> bool:
+    return any(call.by_phone and not call.over for call in calls_shown_to(state, session_id))
+
+
+async def end_browser_calls(state: State, here: Call) -> None:
+    """Somebody talks to Purti in one place at a time, and `here` is where they are now."""
+    for call in calls_shown_to(state, here.session_id):
+        if call is not here and call.move_away and not call.over:
+            await call.move_away()
+
+
 def calls_shown_to(state: State, session_id: str) -> list[Call]:
     """Also finds phone calls that were linked to this page."""
     return [call for call in state.elder_calls.values() if call.session_id == session_id]

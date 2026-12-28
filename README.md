@@ -53,6 +53,7 @@ Browser and phone calls run through the same pipeline: caller → Saaras → Sar
 
 **Three ways to talk:** the button on the page, "Call me", or a QR code that opens the phone's calling app. Someone who calls from the QR code can key in a code from the page to see that call there too (`voice_worker/worker/link_codes.py`).
 
+- **One conversation at a time:** picking up a call from Purti ends that visitor's browser call, and the page starts no browser call while they are on the phone.
 - **"Call me" is separate from the agent** (`backend/app/routers/callback.py`). Only the page can use it, for ordinary numbers in the countries in `CALLBACK_ALLOWED_COUNTRY_CODES`, and only a few times an hour for each visitor, number and network address.
 - **Emergencies:** if someone sounds in danger, Purti stays calm and points them to 112. The family alert is only simulated: it appears in the live view, and on a phone call it is also sent as a text message to the caller's own number. No family member is ever contacted.
 
@@ -98,12 +99,6 @@ Two scripts test the real thing, using your Sarvam credits:
 ```bash
 poetry run python scripts/smoke_sarvam.py      # every Sarvam model works with your key
 poetry run python scripts/simulate_call.py     # a scripted call; add --phone or --barge-in
-```
-
-Pushing restarts the live services and can cut off a call. To check first that nobody is on one:
-
-```bash
-poetry run python scripts/active_calls.py
 ```
 
 ## Set up the database

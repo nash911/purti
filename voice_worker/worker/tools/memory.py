@@ -2,6 +2,9 @@
 
 import asyncio
 
+from purti_shared.config import Settings
+
+from ..checks import doubt_about_name, sounds_alike
 from ..memory import as_name, forget_elder
 from ..state import Call
 from .registry import Result, Tool
@@ -18,11 +21,29 @@ NOTE_KINDS = [
 ]
 
 
-def memory_tools(call: Call) -> list[Tool]:
+def memory_tools(call: Call, settings: Settings) -> list[Tool]:
     """Empty for callers with a hidden number, since there is nobody to remember."""
     if call.elder_id is None:
         return []
     store, elder = call.store, {"elder_id": call.elder_id}
+
+    async def misheard(name: str) -> str:
+        before = call.name_in_doubt
+        if before and sounds_alike(name, before):
+            return ""  # Heard the same way twice, so it is only an unusual name.
+        doubt = await doubt_about_name(settings, name)
+        if doubt == "no name":
+            return "That is not a name. Go on helping them, and do not ask for their name."
+        if not doubt:
+            return ""
+        call.name_in_doubt = name
+        if before:
+            return "It is still unclear. Go on without a name, and do not ask for it again."
+        return (
+            f'"{name}" was probably misheard. Do not call them that. Say in one short sentence '
+            "that you did not hear their name well, and ask them to say it once more, slowly. If "
+            "they also asked for something, help with that first."
+        )
 
     async def remember(content: str, kind: str, elder_agreed: bool = False) -> Result:
         if kind == "health" and not (elder_agreed and call.agreed_to_last_question()):
@@ -33,6 +54,8 @@ def memory_tools(call: Call) -> list[Tool]:
         if kind == "name":
             if not (name := as_name(content)):
                 return {"error": "Not saved. Give only the name itself, without other words."}
+            if problem := await misheard(name):
+                return {"error": f"Not saved. {problem}"}
             await store.update("elders", {"id": call.elder_id}, {"full_name": name})
             call.name = name
             return {"saved": True, "advice": "Use this name from now on, and go on helping."}

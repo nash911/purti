@@ -1,3 +1,4 @@
+import asyncio
 import io
 import wave
 from uuid import uuid4
@@ -38,6 +39,7 @@ from worker.pipeline import (
 )
 from worker.recordings import Recorder
 from worker.state import Call
+from worker.visitors import end_browser_calls, is_on_the_phone
 
 
 class FakeTransport(BaseTransport):
@@ -233,6 +235,46 @@ def test_calls_beyond_the_limit_are_turned_away():
             socket.receive_text()
     assert closed.value.code == 1013
     assert app.state.active_calls == 20
+
+
+def closed_with(socket) -> int:
+    with pytest.raises(WebSocketDisconnect) as closed:
+        while True:
+            socket.receive_text()
+    return closed.value.code
+
+
+def test_nobody_talks_to_purti_in_two_places(monkeypatch):
+    started = []
+
+    async def talk(call, *_, **__):
+        started.append(call)
+        while not call.over:  # noqa: ASYNC110
+            await asyncio.sleep(0.01)
+
+    monkeypatch.setattr("worker.calls.run_elder_call", talk)
+    app = create_app(Settings(), ResilientStore(None))
+    page = "/ws/voice/session-1"
+    with TestClient(app) as client:
+        with client.websocket_connect(page, headers=ORIGIN) as first:
+            first.send_json({"name": ""})
+            while not started:
+                pass
+            with client.websocket_connect(page, headers=ORIGIN) as second:
+                second.send_json({"name": ""})
+                assert closed_with(first) == 4002  # The newer one goes on.
+                phone = Call("p", "session-1", "en-IN", ResilientStore(None), by_phone=True)
+                app.state.elder_calls["p"] = phone
+                with client.websocket_connect(page, headers=ORIGIN) as third:
+                    third.send_json({"name": ""})
+                    assert closed_with(third) == 4001
+                client.portal.call(end_browser_calls, app.state, phone)
+                assert closed_with(second) == 4002
+                phone.over = True  # Still saving, but they can already start another call.
+                assert not is_on_the_phone(app.state, "session-1")
+                assert not is_on_the_phone(app.state, "session-2")
+                for call in started:
+                    call.over = True
 
 
 def test_the_page_can_show_and_delete_what_is_remembered(monkeypatch):

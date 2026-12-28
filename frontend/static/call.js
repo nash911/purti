@@ -16,6 +16,13 @@ const examples = document.getElementById("examples");
 let call = null;
 let visitor = { name: "", remembered: false, recorded: false, demo: false };
 
+// Why the voice worker closed a call, if it says so.
+const REASONS = {
+  1013: "All lines are busy. Please try again in a few minutes.",
+  4001: "You are already talking to Purti on your phone. Please end that call first.",
+  4002: "This call has ended, because you are now talking to Purti somewhere else.",
+};
+
 const EXAMPLES = {
   "kn-IN": [
     "ಪಿಂಚಣಿ ಬಗ್ಗೆ ಒಂದು ಪತ್ರ ಬಂದಿದೆ, ಅದನ್ನ ವಿವರಿಸ್ತೀರಾ?",
@@ -54,7 +61,7 @@ class Call {
     });
     this.socket.send(JSON.stringify({ name }));
     this.socket.onclose = ({ code }) => {
-      const reason = code === 1013 ? "All lines are busy. Please try again in a few minutes." : "Call ended.";
+      const reason = REASONS[code] || "Call ended.";
       // Purti can hang up too, so let its goodbye play to the end.
       const left = Math.max(0, (this.playAt ?? 0) - this.audio.currentTime);
       setTimeout(() => this.audio.state !== "closed" && endCall(reason), left * 1000);

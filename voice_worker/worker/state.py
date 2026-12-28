@@ -39,6 +39,7 @@ class Call:
     # Deletes the recordings of their calls, if there can be any.
     delete_recordings: Callable[[], Awaitable[None]] | None = None
     name: str = ""  # What to call the elder, once it is known.
+    name_in_doubt: str = ""  # Probably misheard, so they were asked to say it again.
     known: str = ""  # What Purti remembered about them when the call began.
     # All the words of the notices they shared, the latest first.
     papers: list[str] = field(default_factory=list)
@@ -69,6 +70,9 @@ class Call:
     quiet: Callable[[], Awaitable[None]] | None = None
     last_heard: float = 0.0  # When the other person last spoke, on the monotonic clock.
     by_phone: bool = False
+    over: bool = False  # Nobody is on the line any more, though something may still be saving.
+    # Ends a browser call, because they are now talking to Purti somewhere else.
+    move_away: Callable[[], Awaitable[None]] | None = None
     family_alerted: bool = False
     other_line: "Call | None" = None  # The call that runs alongside this one.
     # What they have just said, before it is certain that they have finished.

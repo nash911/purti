@@ -7,6 +7,7 @@ just the same but is not shown anywhere.
 import logging
 import secrets
 import time
+from collections.abc import Awaitable, Callable
 
 from pipecat.frames.frames import Frame, InputDTMFFrame
 from pipecat.serializers.twilio import TwilioFrameSerializer
@@ -49,8 +50,10 @@ class LinkCodes:
 class Keypad:
     """What one caller types."""
 
-    def __init__(self, call: Call, codes: LinkCodes):
-        self._call, self._codes = call, codes
+    def __init__(
+        self, call: Call, codes: LinkCodes, linked: Callable[[], Awaitable[None]] | None = None
+    ):
+        self._call, self._codes, self._linked = call, codes, linked
         self._typed, self._tries = "", 0
 
     async def press(self, key: str) -> None:
@@ -67,6 +70,8 @@ class Keypad:
             return
         self._tries = _MOST_TRIES
         _follow(self._call, session_id)
+        if self._linked:
+            await self._linked()
         await self._say(PHONE_IS_LINKED)
 
     async def _say(self, phrases: dict) -> None:
