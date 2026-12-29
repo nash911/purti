@@ -507,7 +507,12 @@ def about_the_form(guide: FormGuide) -> str:
         f'It is not for everyone: it says "{box.only_if}". Unless they have told you enough to be '
         "sure, first ask only whether that is so for them, in simple words. If not, they leave "
         "all of it empty."
-        if box.only_if
+        if box.only_if and not box.note
+        else "",
+        f'Right beside it is printed: "{box.note}". That decides who fills it in and how, so go by '
+        "all of it, and tell them what matters of it for them. They are a person, so an "
+        "individual is what they are, and what is only for companies stays empty."
+        if box.note
         else "",
         f'The top of the form says about it: "{box.rule}" That goes only for the people it names. '
         "Everyone else fills in this box as usual."

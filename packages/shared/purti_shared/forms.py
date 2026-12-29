@@ -48,7 +48,9 @@ _NUMBER = re.compile(rf"(?:^|[|☐*]|[ \t]{{3,}})[ \t]*\(?{_ANY_NUMBER}", re.M)
 _WITHIN_A_LINE = re.compile(rf"(?<=\S)[ \t]+{_ANY_NUMBER}(?=[A-Z])")
 _PRINTED_PAGE = re.compile(r"^\[Page (\d+)\]$", re.M)
 # Document AI describes pictures and rows of empty squares in its own words.
-_PICTURE = re.compile(r"^[^\w\n\f]*(?:The|This) (?:image|picture|photo)\b[^\n\f]*", re.M)
+_PICTURE = re.compile(
+    r"(?:^|(?<=\f))[^\w\n\f]*(?:The|This) (?:image|picture|photo)\b[^\n\f]*", re.M
+)
 # A good place to cut a long form in two.
 _START_OF_A_PART = re.compile(r"(?:(?:section|part)\s+)?(?:[A-Z]|\d{1,2})[.):]?\s+[^\W\d]", re.I)
 
@@ -63,9 +65,26 @@ _IS_A_FORM = {
     "criteria": {"form": "a form for the reader to fill in", "other": "anything else"},
 }
 
+# A long form often comes with pages of guidance, and boxes were made of the examples there.
+_WHAT_PAGE = {
+    "type": "choice",
+    "instructions": "This is one page of a form. What is it for?",
+    "criteria": {
+        "fill_in": "The person writes their own details on this page: it has empty lines, empty "
+        "boxes or tick boxes for them, or is the place where they sign",
+        "guidance": "The person only reads this page: it explains how to fill in the form, with "
+        "examples, or lists codes, terms, fees, addresses or papers to enclose",
+        "others": "Only somebody else writes on this page, such as an officer who certifies who "
+        "the person is, a doctor, or the office",
+    },
+}
+_NOT_TO_FILL_IN = 0.6
+
 _OFFICE = re.compile(
     r"\b(?:official use|use only|office use)\b|to be filled (?:in|out) by the|कार्यालय|ಕಚೇರಿ", re.I
 )
+# The heading of a part that the office fills in, or gives back as a receipt.
+_OFFICE_PART = re.compile(r"\b(?:office|official|bank)(?:['’]s)? use\b|\backnowledge?ment\b", re.I)
 # Two views of the same question. Each alone misses some.
 _WHOSE = (
     "A form has a column for the office beside the boxes of the applicant, and reading it mixed "
@@ -84,6 +103,7 @@ _OWNERS = {
 _LIKELY_THE_OFFICE = 0.4
 _SIDE_BY_SIDE = re.compile(r"\||[ \t]{4,}")
 _LONGEST_PIECE = 200
+_SHORTEST_NOTE, _LONGEST_NOTE = 15, 300
 
 _PROMPT = """You prepare paper forms so that a voice assistant can guide an elderly person through \
 them, one question at a time. Below is a part of a form as it was read from paper. List every \
@@ -116,8 +136,9 @@ choices are all of them. A number over many different questions is a heading, no
 Before the first question of each part of the form, write its printed heading after a #.
 Leave out instructions, lists of papers to enclose, statements that they only agree to, and page \
 numbers. Leave out everything that the office fills in, which is often printed in a column beside \
-the questions, such as the application number, where it was handed in, checks and the decision. \
-Write nothing else. If there is no question in this part, write only -
+the questions, such as the application number, where it was handed in, checks, the decision and \
+the receipt that it gives back. Write nothing else. If there is no question in this part, write \
+only -
 
 Example:
 2. About you
@@ -148,19 +169,22 @@ class Box(BaseModel):
     is_table: bool = False
     only_if: str = ""  # The printed words that limit it to some people.
     meaning: str = ""
+    note: str = ""  # What is printed in brackets right after the label, word for word.
     rule: str = ""  # What the top of the form says about this box by its number, word for word.
 
 
 async def read_form(settings: Settings, text: str) -> list[Box]:
     """The boxes to fill in, in order. Empty if this is not a form that is still to be filled in."""
     as_read, _, as_printed = _PICTURE.sub("", text).partition(AS_PRINTED)
-    as_read = _with_lost_pages(as_read, as_printed)
-    as_read, as_printed = (
-        _once(_PRINTED_PAGE.sub("\n", part))[:_MOST_LETTERS] for part in (as_read, as_printed)
-    )
-    kind = await decide(settings, {"document": as_read[:4000]}, _IS_A_FORM)
+    pages = _with_lost_pages(as_read, as_printed)
+    kind = await decide(settings, {"document": "\n".join(pages)[:4000]}, _IS_A_FORM)
     if kind["form"] < _LIKELY:
         return []
+    pages, as_printed = await _to_fill_in(settings, pages, as_printed)
+    as_read, as_printed = (
+        _once(_PRINTED_PAGE.sub("\n", part))[:_MOST_LETTERS]
+        for part in ("\n".join(pages), as_printed)
+    )
     front, numbered = _best_numbered(as_read, as_printed)
     # Only a column beside the boxes. Elsewhere, the office has a part of its own.
     has_office = bool(_OFFICE.search("\n".join(numbered.values())))
@@ -192,7 +216,39 @@ async def read_form(settings: Settings, text: str) -> list[Box]:
     return boxes
 
 
-def _with_lost_pages(as_read: str, as_printed: str) -> str:
+async def _to_fill_in(
+    settings: Settings, pages: list[str], as_printed: str
+) -> tuple[list[str], str]:
+    """Both copies without the pages that the person does not write on."""
+
+    async def is_theirs(page: str) -> bool:
+        if not _letters(page):
+            return False
+        return (await decide(settings, {"page": page[:4000]}, _WHAT_PAGE))[
+            "fill_in"
+        ] >= _NOT_TO_FILL_IN
+
+    if len(pages) == 1:
+        return pages, as_printed
+    try:
+        theirs = await asyncio.gather(*map(is_theirs, pages))
+    except Exception as error:
+        logger.warning("Could not sort the pages of a form: %s", type(error).__name__)
+        return pages, as_printed
+    if not any(theirs):
+        return pages, as_printed
+    first, *copies = _PRINTED_PAGE.split(as_printed)
+    kept = [
+        f"[Page {number}]{page}"
+        for number, page in zip(copies[::2], copies[1::2], strict=True)
+        if int(number) > len(pages) or theirs[int(number) - 1]
+    ]
+    return [page for page, is_one in zip(pages, theirs, strict=True) if is_one], first + "".join(
+        kept
+    )
+
+
+def _with_lost_pages(as_read: str, as_printed: str) -> list[str]:
     """Some pages are read as a picture, and then most of their words are only in the other copy."""
     pages = as_read.split(PAGE_BREAK)
     copies = _PRINTED_PAGE.split(as_printed)[1:]
@@ -203,7 +259,7 @@ def _with_lost_pages(as_read: str, as_printed: str) -> str:
         lost = [piece for piece in words if at < len(pages) and piece not in _letters(pages[at])]
         if len(lost) > _MOST_LOST * len(words):
             pages[at] = page
-    return "\n".join(pages)
+    return pages
 
 
 def _once(text: str) -> str:
@@ -374,8 +430,10 @@ def _parsed(line: str, piece: str) -> Box | str | None:
     if mark := re.match(_ANY_NUMBER, label):
         number, label = _number_of(mark), label[mark.end() :]
     number = number.strip(" .()").replace(" ", "")
-    if not re.search(rf"(?<!\d){'[ ]?'.join(map(re.escape, number))}[\s.)]", piece):
-        number = ""  # The model likes to count for itself.
+    # The model likes to count for itself. A letter alone, such as (a), is a part of a numbered box.
+    printed = rf"(?<!\d){'[ ]?'.join(map(re.escape, number))}[\s.)]"
+    if not re.match(r"\d", number) or not re.search(printed, piece):
+        number = ""
     listed = dict.fromkeys(
         words
         for one in choices.split(";")
@@ -392,7 +450,17 @@ def _parsed(line: str, piece: str) -> Box | str | None:
         is_table=kind == "table",
         only_if=only_if if _is_printed(only_if, piece) else "",
         meaning=meaning,
+        note=_note_beside(label, piece),
     )
+
+
+def _note_beside(label: str, piece: str) -> str:
+    """A model that only read "for individuals" told a married woman to leave out her father."""
+    words = r"\W+".join(map(re.escape, re.findall(r"\w+", label)))
+    note = re.search(
+        rf"(?<!\w){words}\W{{0,3}}\(([^()\n]{{{_SHORTEST_NOTE},{_LONGEST_NOTE}}})\)", piece
+    )
+    return " ".join(note[1].split()) if words and note else ""
 
 
 def _is_printed(words: str, piece: str) -> bool:
@@ -409,7 +477,7 @@ def _joined(found: list[list[Box | str]], numbered: dict[str, str]) -> list[Box]
     for one in (one for piece in found for one in piece):
         if isinstance(one, str):
             heading = one
-        elif one.label or heading:
+        elif (one.label or heading) and not _OFFICE_PART.search(heading):
             box = one.model_copy(update={"section": heading, "label": one.label or heading})
             if not one.label and (mark := re.match(_ANY_NUMBER, heading)):
                 box.number, box.label = _number_of(mark), heading[mark.end() :]

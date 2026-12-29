@@ -339,3 +339,53 @@ def test_a_choice_is_marked_only_once_it_is_clear(said, worth, tick):
     box = Box(label="Income", choices=["Less than 25 000", "More than 25 000"])
     form = FormGuide([box], helping=True, talking_of_it=True, worth=worth)
     assert on_the_page(form, said)["box"]["tick"] == tick
+
+
+async def test_pages_of_guidance_are_left_out(replies, monkeypatch):
+    async def decide(_settings, state, question):
+        if "page" in state:
+            return {"fill_in": 0.1 if "example" in state["page"] else 0.9}
+        return {"form": 0.9}
+
+    monkeypatch.setattr(forms, "decide", decide)
+    pages = [
+        "Name ____",
+        "For example, write the name like this: Surname | R | A | O",
+        "Place ____",
+    ]
+    printed = "[Page 1]\nName ____\n\n[Page 2]\nFor example\n\n[Page 3]\nPlace ____"
+    kept, copies = await forms._to_fill_in(Settings(), pages, printed)
+    assert kept == [pages[0], pages[2]]
+    assert "example" not in copies and "Place" in copies
+
+
+async def test_a_form_is_read_whole_if_its_pages_cannot_be_sorted(monkeypatch):
+    async def decide(*_):
+        raise TimeoutError
+
+    monkeypatch.setattr(forms, "decide", decide)
+    assert await forms._to_fill_in(Settings(), ["One", "Two"], "") == (["One", "Two"], "")
+
+
+def test_parts_for_the_office_and_letters_as_numbers():
+    piece = "(a) Your name ____ FOR OFFICE USE ONLY Checked by ____"
+    box = forms._parsed("a | Your name | - | write | - | - | Your name.", piece)
+    assert (box.number, box.label) == ("", "Your name")
+    office = forms._parsed("- | Checked by | - | write | - | - | -", piece)
+    assert [one.label for one in forms._joined([[box, "FOR OFFICE USE ONLY", office]], {})] == [
+        "Your name"
+    ]
+
+
+def test_what_is_printed_beside_a_box_is_kept():
+    piece = (
+        "6 Father's Name (Only individuals: even married women give their father's name)\nCity (*)"
+    )
+    box = forms._parsed("6 | Father's Name | - | write | - | - | Your father.", piece)
+    assert box.note == "Only individuals: even married women give their father's name"
+    assert box.note in about_the_form(FormGuide([box], helping=True, talking_of_it=True))
+    assert not forms._parsed("- | City | - | write | - | - | Your city.", piece).note
+
+
+def test_a_picture_is_left_out_at_the_start_of_a_page():
+    assert forms._PICTURE.sub("", "Name\fThis image shows a form\nPlace") == "Name\f\nPlace"

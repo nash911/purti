@@ -22,8 +22,11 @@ PAGE_BREAK = "\f"
 _READ = ("completed", "partially_completed")
 _FINISHED = (*_READ, "failed", "rejected")
 
+_START_OF_A_PDF = b"%PDF-"
+_BEFORE_A_PDF = 1024  # Other bytes can come first, and PDF readers allow this many.
+
 # How each kind of file begins. The type that a browser or website claims can be wrong.
-_KINDS = ((b"%PDF-", "pdf", "application/pdf"), (b"\x89PNG\r\n", "png", "image/png"))
+_KINDS = ((b"\x89PNG\r\n", "png", "image/png"),)
 _JPEG = (b"\xff\xd8\xff", "jpg", "image/jpeg")
 
 
@@ -36,6 +39,8 @@ def kind_of(data: bytes) -> tuple[str, str] | None:
     for start, ending, media_type in (*_KINDS, _JPEG):
         if data.startswith(start):
             return ending, media_type
+    if _START_OF_A_PDF in data[:_BEFORE_A_PDF]:
+        return "pdf", "application/pdf"
     return None
 
 
@@ -53,6 +58,8 @@ async def read_document(settings: Settings, data: bytes) -> str:
     if settings.sarvam_api_key is None:
         raise RuntimeError("SARVAM_API_KEY is not set")
     ending, media_type = kind
+    if ending == "pdf":
+        data = data[data.index(_START_OF_A_PDF) :]
     headers = {"api-subscription-key": settings.sarvam_api_key.get_secret_value()}
     async with asyncio.timeout(_SECONDS), httpx.AsyncClient(headers=headers, timeout=30) as client:
         started = await client.post(
