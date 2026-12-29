@@ -223,3 +223,33 @@ async def test_kannada_amounts_are_spoken_in_full(text, spoken):
 )
 async def test_everything_else_is_left_to_the_voice(text):
     assert await speakable(text) == text
+
+
+@pytest.mark.parametrize(
+    ("text", "spoken"),
+    [
+        ('Tick "Less than SEK 25 000".', 'Tick "Less than SEK 25,000".'),
+        ("यह SEK 250 001 - 500 000 वाला विकल्प है।", "यह SEK 250,001 - 500,000 वाला विकल्प है।"),
+        ("ಸುಮಾರು 1 000 000 ಜನ", "ಸುಮಾರು 1,000,000 ಜನ"),
+        ("It costs 1\u00a0250 EUR or €\u202f12 500.", "It costs 1,250 EUR or €12,500."),
+        ("About 25 000 people", "About 25,000 people"),
+    ],
+)
+async def test_amounts_with_spaces_are_spoken_as_one_number(text, spoken):
+    assert (await speakable(text)).replace("€\u202f", "€") == spoken
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Bengaluru 560 001",
+        "Mysuru 570 000",
+        "Call 1800 123 000",
+        "Call +91 98 765 000",
+        "Your PNR is 482 913 000 1",
+        "Platform 2 123 metres on",
+        "On 29 12 2026 at 10 300 people came",
+    ],
+)
+async def test_codes_and_phone_numbers_with_spaces_stay_as_they_are(text):
+    assert await speakable(text) == text

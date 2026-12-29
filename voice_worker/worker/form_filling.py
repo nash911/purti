@@ -24,7 +24,7 @@ _GOES_ON, _SURELY_NEXT, _SURELY = 0.6, 0.85, 0.75
 _NEXT, _HERE = "next", "here"
 _BOXES_AHEAD = 40
 # Those of ISO 4217 that are likely on a form, without the ones that are also English words.
-_MONEY = set(
+MONEY = set(
     "AED AUD BDT BHD BND BRL BTN CAD CHF CNY CZK DKK EGP ETB EUR FJD GBP GHS HKD HUF IDR ILS INR "
     "ISK JOD JPY KES KRW KWD LKR MAD MMK MUR MVR MXN MYR MZN NAD NGN NOK NPR NZD OMR PHP PKR PLN "
     "QAR RON RSD RUB RWF SAR SCR SEK SGD THB TTD TWD TZS UAH UGX USD UZS VND XAF XOF ZAR ZMW "
@@ -452,7 +452,7 @@ def _money_of(boxes: list[Box]) -> list[str]:
     printed = " ".join(
         " ".join([one.label, one.which, one.section, *one.parts, *one.choices]) for one in boxes
     )
-    codes = [code for code in re.findall(r"\b[A-Z]{3}\b|[$€£₹]", printed) if code in _MONEY]
+    codes = [code for code in re.findall(r"\b[A-Z]{3}\b|[$€£₹]", printed) if code in MONEY]
     return [code for code, _ in Counter(codes).most_common(_MOST_NAMED)]
 
 

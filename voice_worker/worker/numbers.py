@@ -1,6 +1,8 @@
-"""Writes out the Kannada numbers that the voice reads wrongly."""
+"""Rewrites the numbers that the voice reads wrongly."""
 
 import re
+
+from .form_filling import MONEY
 
 # Bulbul v4 drops round tens after a hundred when it reads digits in Kannada: it says 650 as "six
 # hundred", 1,150 as "eleven hundred". It reads the same number correctly when written in words.
@@ -12,6 +14,21 @@ _FULL_HOUR = re.compile(
     r"(?<![\d:])(\d{1,2}):00(?!\d|\s*[AaPp]\.?[Mm])(?:\s*(ಗಂಟೆ|ಕ್ಕೆ|ಗೆ(?![\u0c80-\u0cff])))?"
 )
 
+# Many forms group digits with spaces, and the voice reads "25 000" as "twenty-five zero" in every
+# language. PIN codes, phone and ticket numbers have spaces too, so without a currency only round
+# thousands are amounts, and never three digits and three, like a PIN code.
+_CURRENCY = "(?:" + "|".join(sorted(map(re.escape, MONEY))) + "|Rs\\.?)"
+_SPACE = "[ \u00a0\u2009\u202f]"
+_GROUPS = rf"[1-9]\d{{0,2}}(?:{_SPACE}\d{{3}})+"
+_START, _END = rf"(?<![\w.:/,+-])(?<!\d{_SPACE})", rf"(?!{_SPACE}?\d|[.,:/]\d|\w)"
+_RANGE = rf"{_GROUPS}(?:\s*[-–]\s*{_GROUPS})?"
+_SPACED_AMOUNT = re.compile(
+    rf"(?<!\w){_CURRENCY}\s?{_RANGE}{_END}"
+    rf"|{_START}{_RANGE}\s?{_CURRENCY}(?!\w)"
+    rf"|{_START}(?:[1-9]\d?|[1-9]\d{{0,2}}(?:{_SPACE}\d{{3}})+){_SPACE}000{_END}"
+)
+_BETWEEN_GROUPS = re.compile(rf"(?<=\d){_SPACE}(?=\d{{3}}(?!\d))")
+
 _KANNADA = re.compile(r"[\u0c80-\u0cff]")
 # Amounts, not parts of times, decimals, dates, codes or phone numbers.
 _AMOUNT = re.compile(
@@ -21,6 +38,7 @@ _AMOUNT = re.compile(
 
 async def speakable(text: str, _type: object = None) -> str:
     """A text transform for the voice only. Transcripts and the page keep the digits."""
+    text = _SPACED_AMOUNT.sub(lambda amount: _BETWEEN_GROUPS.sub(",", amount[0]), text)
     if not _KANNADA.search(text):
         return text
     return _AMOUNT.sub(_in_words, _FULL_HOUR.sub(_full_hour, text))
