@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass
@@ -110,7 +111,7 @@ _TIMES_TO_ASK_IF_THERE = 2
 # People answering a business call reply faster than an elder who is thinking.
 _THIRD_PARTY_PAUSES = Pauses(finished=0.6, unfinished=1.5)
 _NAME_CHECK_SECONDS = 1.5  # Only for the turn in which they give their name.
-_FORM_CHECK_SECONDS = 2  # Only while they fill in a form. Without it, amounts can be wrong.
+_FORM_CHECK_SECONDS = 3  # Only while they fill in a form. To find another box takes the longest.
 _LANGUAGE_CHECK_SECONDS = 0.5  # Longer than the pause itself. If it is slow, do not wait.
 # After this many answers, an errand should be wrapping up.
 _MANY_ANSWERS = 8
@@ -213,6 +214,10 @@ async def _look_for_a_form(call: Call, settings: Settings) -> None:
         await rates_of_today()
 
 
+_WORDS_OF_A_LETTER = 20  # Fewer are never a letter that someone reads aloud.
+_A_FORM = re.compile("form|ॉर्म|फार्म|ಫಾರ್ಮ|ಫಾರಂ", re.I)
+
+
 async def _keep_promises(call: Call, outbound: OutboundCalls, settings: Settings) -> None:
     """Purti sometimes says "let me call them" and then waits, while the elder waits for Purti."""
     heard, seen = call.last_heard, len(call.journal)
@@ -224,6 +229,9 @@ async def _keep_promises(call: Call, outbound: OutboundCalls, settings: Settings
         return call.last_heard == heard and len(call.journal) == seen and not outbound.busy(call)
 
     promise = await unkept_promise(settings, call.journal)
+    away = call.form is not None and call.form.helping and not call.form.talking_of_it
+    if away and _A_FORM.search(promise):
+        return  # Putting the form away needs no tool, so saying it is doing it.
     if promise and call.notify and nothing_happened():
         call.doubted[reminded] += 1
         await call.notify(
@@ -321,10 +329,11 @@ async def _second_thoughts(call: Call, outbound: OutboundCalls, settings: Settin
         return
     if call.elder_id and not call.name and not call.forget and _name_is_due(call):
         await learn_name(call, settings)
+    # One after the other, so that Purti is never given two corrections at once.
+    if not is_filling_in_a_form(call) or call.is_planning_a_call:
+        await _keep_promises(call, outbound, settings)
     if is_filling_in_a_form(call):
         return  # What to write is on the form and in their own words, not in any tool.
-    # One after the other, so that Purti is never given two corrections at once.
-    await _keep_promises(call, outbound, settings)
     await _check_news(call, outbound, settings)
     await _check_facts(call, settings)
 
@@ -454,15 +463,31 @@ def _about_papers(call: Call) -> str:
     return ""
 
 
+_PHONE_FOR_THEM = (
+    "If they want something booked, ordered, repaired or arranged, or a place phoned, that tool is "
+    "prepare_phone_call. When they ask whether you can do it, they want it done, so do not ask "
+    "whether you may phone or look for a place, but use it."
+)
+
+
 def _about_a_planned_call(call: Call) -> str:
     if not call.is_planning_a_call or call.call_planned is None:
         return ""
-    who = call.call_planned[0]
+    who, since = call.call_planned
+    if sum(line["role"] == "agent" for line in call.transcript[since:]) > 1:
+        return (
+            f"You are about to phone {who}, and have asked the elder twice what you need for it. "
+            "That is enough. Unless their latest words are about something else or they do not "
+            "want the call, your reply is make_phone_call, now and without words, with what you "
+            "have. Ask them nothing: the place can do without the rest."
+        )
     return (
-        f"You are about to phone {who} and have asked the elder what you need for it. If their "
-        "latest words answer that, even in part, or tell you to go ahead, use make_phone_call now, "
-        "with everything they said. Ask nothing more and look nothing up first. If they do not "
-        "want the call, or talk about something else, go along with that. "
+        f"You are about to phone {who}, and have asked the elder what you need for it. You ask for "
+        "that only once: many elders do not know a brand, a model or a number, and the place will "
+        "ask for what is missing. So if their latest words answer any part of it, or tell you to "
+        "go ahead, your reply is make_phone_call, now and without words, with everything they "
+        "said. Look nothing up first. Only if they do not want the call, or talk about something "
+        "else, go along with that."
     )
 
 
@@ -490,14 +515,19 @@ _MONEY_FIRST = {
 def reminder(call: Call, outbound: OutboundCalls | None = None, can_search: bool = False) -> str:
     """What matters most for the next reply. Without it, the model often misses these."""
     language = LANGUAGE_NAMES[call.language]
-    if call.language == "en-IN" and call.indian_language:
-        home = LANGUAGE_NAMES[call.indian_language]
+    # They may have changed language, and then the model goes on in the one used so far.
+    reply = (
+        f" Now they speak {language}. So reply in {language} only, even though the conversation so "
+        "far was in another language."
+        if call.changed_language
+        else f" Reply in {language}."
+    )
+    is_long = len(call.latest_words().split()) >= _WORDS_OF_A_LETTER
+    if call.language == "en-IN" and call.indian_language and is_long:
         reply = (
-            f"Reply in English. But if they were clearly reading a letter aloud, reply in {home}: "
-            f"use explain_document with {call.indian_language}."
+            " If they were clearly reading a letter aloud, use explain_document with "
+            f"{call.indian_language}.{reply}"
         )
-    else:
-        reply = f"Reply in {language}."
     phone_call = outbound.status(call) if outbound else ""
     tasks = (
         f"What they wanted before their latest words:\n{call.tasks}\nTake the next step yourself "
@@ -574,25 +604,25 @@ def reminder(call: Call, outbound: OutboundCalls | None = None, can_search: bool
         return (
             f"In India it is now {now_there:%A, %d %B %Y}. {_about_papers(call)}{now}{ending}"
             f"{danger}Go only by what they say is happening to them: a question about the "
-            f"form is no danger. {reply} Use one or two short, simple sentences, and leave out "
-            f"what they did not ask.{new_words}"
+            f"form is no danger. Use one or two short, simple sentences, and leave out "
+            f"what they did not ask.{new_words}{reply}"
         )
     return (
         f"In India it is now {clock_time(now_there)} on {now_there:%A, %d %B}, and tomorrow is "
         f"{now_there + timedelta(days=1):%A, %d %B}. {last_night}{tasks}{phone_call} "
-        f"{_about_papers(call)}{_about_a_planned_call(call)}{now}{ending}{name}{reply} "
+        f"{_about_papers(call)}{now}{ending}{name} "
         "If they doubt a fact, check it again with a tool instead of repeating it. If "
-        "they say goodbye or want to stop, use hang_up. "
+        "they say goodbye or want to end this call, use hang_up. Wanting to stop something else, "
+        "such as a form, a search or a topic, is no reason to. "
         f"{danger}{look_up}When you reply, use one short sentence of at most 15 words, or two if "
         "you must. Give just what they asked, and stop: do not repeat their question, say their "
         "name, or ask if they need anything else. Never estimate: a fare, price, time, score or "
         "road that no tool gave you is not known, so say just that. "
         # The model does what comes last most reliably. Further up, it often asked for details.
         "If a tool can find this out, call it now, without words and without asking anything "
-        "first. If they want something booked, ordered, repaired or arranged, or a place phoned, "
-        "that tool is prepare_phone_call."
+        f"first. {_about_a_planned_call(call) or _PHONE_FOR_THEM}"
         f"{outbound.demo_to_tell(call) + outbound.not_settled(call) if outbound else ''}"
-        f"{new_words}{_MONEY_FIRST.get(sends_money(call), '')}"
+        f"{new_words}{_MONEY_FIRST.get(sends_money(call), '')}{reply}"
     ).strip()
 
 
@@ -1105,6 +1135,9 @@ async def _converse(
             speech = ""
         if succeeded and toolbox[name].silent and parts.voice.words_in_reply:
             speech = ""
+        if call.changed_language:
+            # The result is what the model reads last, and then it falls back into the other one.
+            result = result | {"reply_only_in": LANGUAGE_NAMES[call.language]}
         await params.result_callback(
             result,
             properties=None if speech is None else FunctionCallResultProperties(run_llm=False),

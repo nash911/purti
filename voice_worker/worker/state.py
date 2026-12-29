@@ -150,6 +150,11 @@ class Call:
             self.indian_language = language
 
     @property
+    def changed_language(self) -> bool:
+        """Whether another language than the present one was spoken on this call."""
+        return any(used != self.language for used in self.languages_used)
+
+    @property
     def reacting_to_news(self) -> bool:
         return self.news_came and not self.hearing
 
@@ -220,11 +225,14 @@ class Call:
         parts = [_loosely(word) for word in re.findall(r"\w+", name)]
         return any(len(part) > 1 and any(w.startswith(part) for w in heard) for part in parts)
 
-    def is_a_name(self, place: str) -> bool:
-        """Whether the elder has only given this word as a person's name, so far."""
+    def lines_with_a_name(self, place: str) -> list[str]:
+        """Their words with this place in them, if they speak of a name each time.
+
+        It can still be a place, as in "My name is Kamala, I live in Mysuru".
+        """
         words = [_loosely(word) for word in re.findall(r"\w{3,}", place)][:1]
         if not words or not words[0]:
-            return False
+            return []
         spoken = [line["text"] for line in self.transcript if line["role"] != "agent"]
         lines = [
             text
@@ -232,8 +240,9 @@ class Call:
             if any(_loosely(word).startswith(words[0]) for word in _words(text))
         ]
         if lines:
-            return all(_GIVES_A_NAME.search(text) for text in lines)
-        return words[0] in [_loosely(word) for word in _words(self.name)]
+            return lines if all(_GIVES_A_NAME.search(text) for text in lines) else []
+        is_theirs = words[0] in [_loosely(word) for word in _words(self.name)]
+        return [f"My name is {self.name}."] if is_theirs else []
 
     def heard_like(self, name: str) -> str:
         """The word of the elder that a name was probably misread from, if one looks like it."""
@@ -467,12 +476,19 @@ _SAME_SOUNDS = (
 _SPELT = {"CA": "CHA", "CHA": "CHHA", "NGA": "NA", "NYA": "NA", "SSA": "SHA", "VOCALIC R": "RU"}
 
 
+# Hindi does not say the "a" at the end of a word, as in "Mysur", but Kannada does.
+_SILENT_A = re.compile(r"(?<=[\u0900-\u097f])([\u0915-\u0939])(?![\w\u0900-\u097f])")
+
+
 def in_english_letters(text: str) -> str:
     """Spell Kannada and Hindi words in English letters, which the model often gets wrong."""
+    text = _SILENT_A.sub("\\1\u094d", text)
     letters: list[str] = []
     for char in text:
         found = re.fullmatch(
-            r"(?:KANNADA|DEVANAGARI) (LETTER|VOWEL SIGN|SIGN) (.+)", name(char, "")
+            # The "candra" vowels are for English words, such as the o in "doctor".
+            r"(?:KANNADA|DEVANAGARI) (LETTER|VOWEL SIGN|SIGN) (?:CANDRA )?(.+)",
+            name(char, ""),
         )
         if not found:
             letters.append(char)

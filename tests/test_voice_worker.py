@@ -149,6 +149,24 @@ async def test_language_check_needs_evidence(monkeypatch):
     assert await check("मुझे हिंदी नहीं आती, कन्नड़", "hi-IN") == "kn-IN"
 
 
+@pytest.mark.parametrize(("sounds_english", "language"), [(0.9, "en-IN"), (0.1, None)])
+async def test_english_in_hindi_letters_is_known_by_its_sounds(
+    monkeypatch, sounds_english, language
+):
+    async def answer(_settings, messages, **_):
+        return (
+            "English" if "Which is it really" in messages[0]["content"] else "is, there | English"
+        )
+
+    async def decide(_settings, state, _question):
+        return {"English": sounds_english if state["words"].isascii() else 0.1}
+
+    monkeypatch.setattr(checks, "chat", answer)
+    monkeypatch.setattr(checks, "decide", decide)
+    heard = "इज देयर अ पेंशन स्कीम फॉर मी?"
+    assert await checks.spoken_language(Settings(), heard, "hi-IN") == language
+
+
 async def test_long_silences_in_speech_are_shortened():
     sound, silence = b"\1\0" * 800, b"\0\0" * 8000 * 3
     frames = [TTSAudioRawFrame(sound + silence, 8000, 1), TTSAudioRawFrame(silence, 8000, 1)]

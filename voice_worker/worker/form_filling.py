@@ -31,6 +31,7 @@ _MONEY = set(
     "$ € £ ₹".split()
 )
 _MOST_NAMED = 3
+_MOST_ALIKE = 6  # Boxes to choose from in a second look.
 # Without this, Purti counted for itself, and they looked for a number that is not there.
 _NO_NUMBER = ", which has no number, so never say one for it"
 _NONE_LEFT = (
@@ -65,6 +66,20 @@ not among those whom this box is only for, the boxes that are only for the same 
 the list too. Boxes that depend on another question stay open. When unsure, a box stays open."""
 
 
+_RETURNS = {
+    "type": "choice",
+    "instructions": "They had put the form away to do something else. What are their latest words "
+    "about?",
+    "criteria": {
+        "elsewhere": "Something else than the form: they answer what the assistant has asked them "
+        "about another matter, such as their address or phone number for a call, ask for something "
+        "else, only say okay, yes or thanks, or say again that they do not want the form now",
+        "goes_on": "They ask to go on with the form, or where they were in it",
+        "a_box": "They ask about a box of the form, or say that one is filled in",
+    },
+}
+
+
 @dataclass
 class FormGuide:
     boxes: list[Box]
@@ -79,6 +94,7 @@ class FormGuide:
     mixes_units: bool = False  # Whether they gave an amount in, say, another currency.
     worth: str = ""  # The amount that they gave for this box, in the unit of the form.
     amount_without_unit: str = ""  # Their words, when Purti must ask which currency it was.
+    fits_better: bool = False  # Whether what they said brought them here from another box.
     none_left: bool = False  # Whether they want to go back to a box, but left none for later.
     # Which boxes stay empty, if that was not known in time for the reply.
     pending: asyncio.Task[list[int]] | None = field(default=None, compare=False)
@@ -223,6 +239,21 @@ async def follow(settings: Settings, guide: FormGuide, said: str, words: str) ->
             "box for later too, or made a mistake in a box that they have already filled in",
         },
     }
+    questions["matter"] = {
+        "type": "choice",
+        "instructions": "What are their latest words about?",
+        "criteria": {
+            "form": "The form: what to write, a word on it, whether a box is done, empty or for "
+            "later, or an answer about themselves for it, such as that they have none of what the "
+            "box is about",
+            "stop": "Closing or stopping the whole form, now or for good, or doing the rest "
+            "another time",
+            "other": "A different matter that they want help with or talk about, such as something "
+            "broken at home, a phone call, a trip, the news, food or their health",
+        },
+    }
+    if not guide.talking_of_it:
+        questions["returns"] = _RETURNS
     questions["amount"] = {
         "type": "choice",
         "instructions": "Do they name an amount or a number of something in their latest words?",
@@ -240,6 +271,17 @@ async def follow(settings: Settings, guide: FormGuide, said: str, words: str) ->
         "latest_words": words,
     }
     answers = await decide_all(settings, state, questions)
+    if not guide.talking_of_it:
+        # They put it away. An answer to another question of Purti is not about the form.
+        now = max(answers["returns"], key=answers["returns"].get)
+        if now == "elsewhere":
+            return replace(
+                guide, moved=False, emptied=[], before=None, none_left=False, fits_better=False
+            )
+        if now == "goes_on":
+            return replace(
+                guide, talking_of_it=True, moved=True, emptied=[], before=None, fits_better=False
+            )
     emptied, pending = guide.known_late(), guide.pending
     if pending and pending.done():
         pending = None
@@ -254,12 +296,16 @@ async def follow(settings: Settings, guide: FormGuide, said: str, words: str) ->
     goes_on = about["finished"] + about["later"] >= _GOES_ON or (
         where[_NEXT] >= _SURELY_NEXT and about["not_finished"] + about["something_else"] < _SURELY
     )
+    left = guide.later - {guide.at}
+    wants_back = answers["back"]["yes"] >= _LIKELY
+    goes_back = bool(left) and wants_back
+    target = await _another_box(settings, guide, state, answers, names, goes_back)
     worth, amount = guide.worth, Worth()
     if answers["amount"]["yes"] >= _LIKELY or guide.amount_without_unit:
         amount = await in_units_of_the_form(
             settings,
-            box,
-            _name(box),
+            box if target is None else guide.boxes[target],
+            _name(box if target is None else guide.boxes[target]),
             _money_of(guide.boxes),
             said,
             f"{guide.amount_without_unit} {words}".strip(),
@@ -270,19 +316,20 @@ async def follow(settings: Settings, guide: FormGuide, said: str, words: str) ->
     )
     if worth and (amount.is_other_unit or amount.lacks_unit or not is_settled):
         goes_on = False  # They need to hear first what to write or tick.
-    left = guide.later - {guide.at}
-    wants_back = answers["back"]["yes"] >= _LIKELY
-    goes_back = bool(left) and wants_back
     if wants_back and not left:
         goes_on = about["finished"] >= _LIKELY
     later = goes_on and about["later"] > about["finished"] and not goes_back
     finished = about["finished"] >= _LIKELY if goes_back else goes_on and not later
-    wanted = max(where, key=where.get)
+    # "Let us leave this one for later" can sound like stopping, but only about this box.
+    settles_a_box = about["finished"] + about["later"] >= _GOES_ON
+    is_away = about["something_else"] >= _LIKELY or (
+        answers["matter"]["form"] < _LIKELY and not settles_a_box
+    )
     moved = replace(
         guide,
         done=set(guide.done),
         later=set(guide.later),
-        talking_of_it=about["something_else"] < _LIKELY,
+        talking_of_it=not is_away,
         emptied=sorted(emptied - guide.done),
         pending=pending,
         worth=worth,
@@ -301,24 +348,8 @@ async def follow(settings: Settings, guide: FormGuide, said: str, words: str) ->
         moved.later.discard(guide.at)
     elif later:
         moved.later.add(guide.at)
-    asked = [
-        key
-        for key in answers.keys() & names.keys()
-        if key != f"box_{guide.at}" and answers[key]["asks"] >= _LIKELY
-    ]
-    about_another = answers["another"]["yes"] >= _LIKELY
-    is_sure = (
-        about_another
-        and wanted in names
-        and where[wanted]
-        >= (
-            _SURELY_ONE_ALIKE
-            if _first_word(names[wanted]) == _first_word(names[f"box_{guide.at}"])
-            else _SURELY_ANOTHER
-        )
-    )
-    if asked or (is_sure and not goes_back):
-        moved.at = int((asked or [wanted])[0].removeprefix("box_"))
+    if target is not None:
+        moved.at = target
         moved.talking_of_it = True
         moved.done.discard(moved.at)
     elif goes_back:
@@ -327,9 +358,57 @@ async def follow(settings: Settings, guide: FormGuide, said: str, words: str) ->
         following = moved.following()
         moved.at = guide.at if following is None else following
     moved.moved = moved.at != guide.at
-    if moved.moved:
+    moved.fits_better = moved.moved and target is not None
+    if moved.moved and target is None:
         moved.worth = moved.amount_without_unit = ""
     return moved
+
+
+async def _another_box(
+    settings: Settings,
+    guide: FormGuide,
+    state: dict,
+    answers: dict[str, dict[str, float]],
+    names: dict[str, str],
+    goes_back: bool,
+) -> int | None:
+    """The box that they ask about or give something for, if it is not the one they are at."""
+    here = f"box_{guide.at}"
+    asked = [
+        key
+        for key in answers.keys() & names.keys()
+        if key != here and answers[key]["asks"] >= _LIKELY
+    ]
+    if asked:
+        return int(asked[0].removeprefix("box_"))
+    if goes_back or answers["another"]["yes"] < _LIKELY:
+        return None
+    where = answers["wanted"]
+    likely = sorted(where.keys() & names.keys() - {here}, key=where.get, reverse=True)
+    if not likely:
+        return None
+    alike = _first_word(names[likely[0]]) == _first_word(names[here])
+    if where[likely[0]] >= (_SURELY_ONE_ALIKE if alike else _SURELY_ANOTHER):
+        return int(likely[0].removeprefix("box_"))
+    # A long form has several boxes that nearly fit, and then none of them stands out. So look
+    # again at just those.
+    second = {
+        "type": "choice",
+        "instructions": "They are at one box of a form, but speak about something that belongs in "
+        "another. Which box is it for? Go by what they have or want to write.",
+        "criteria": {
+            key: f"{names[key]}. {guide.boxes[int(key.removeprefix('box_'))].meaning}"
+            for key in likely[:_MOST_ALIKE]
+        }
+        | {
+            _HERE: f"{names[here]}. That is the box they are at. Also if they only ask what a word "
+            "in it means, or to hear it again",
+            "none": "none of these",
+        },
+    }
+    fits = (await decide_all(settings, state, {"which": second}))["which"]
+    best = max(fits, key=fits.get)
+    return None if best in (_HERE, "none") else int(best.removeprefix("box_"))
 
 
 async def _also_empty(settings: Settings, guide: FormGuide, said: str, words: str) -> list[int]:
@@ -397,6 +476,13 @@ def about_the_form(guide: FormGuide) -> str:
             "want help with it, go through it with them one box at a time, starting with "
             f"{_printed(guide, 0)}. Never read out a list of boxes or box numbers. "
         )
+    if not guide.talking_of_it:
+        left = len(guide.boxes) - len(guide.done)
+        return (
+            "They have put the form that they shared away for now, and are busy with something "
+            "else. Say nothing about it or its boxes, and do not ask about it, until they do. "
+            f"Only if they ask: they were at {_printed(guide, guide.at)}, and {left} are left. "
+        )
     if guide.finished:
         return (
             "They have now been through every box of the form they shared. Say so warmly, and that "
@@ -429,6 +515,7 @@ def about_the_form(guide: FormGuide) -> str:
         guide.worth,
     ]
     left = len(guide.boxes) - len(guide.done | {guide.at})
+    part = f', in the part "{box.section}" of the form' if box.section else ""
     after = (
         "This is the last box. "
         if not left
@@ -436,11 +523,15 @@ def about_the_form(guide: FormGuide) -> str:
         "they say that this one is done, so never name or start another box, nor ask whether to go "
         "on. "
     )
-    begins_a_part = box.section and (
-        guide.at == 0 or guide.boxes[guide.at - 1].section != box.section
+    begins_a_part = (
+        box.section and guide.at > 0 and guide.boxes[guide.at - 1].section != box.section
     )
     start = (
-        "They have come to this box just now, so say which box it is, by its "
+        f"What they have just asked or said belongs in this box{part}, and not in the one before. "
+        "Tell them that with its printed name, and then what to write there, going by what they "
+        "have just told you. "
+        if guide.fits_better
+        else "They have come to this box just now, so say which box it is, by its "
         + ("number and its printed name" if numbered else "printed name")
         + ", and what it means in simple words. Of a long name, say only the first words. "
         + (

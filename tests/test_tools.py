@@ -855,12 +855,28 @@ def test_the_most_likely_town_is_chosen():
     assert max(towns, key=lambda town: _likely(town, "Uttar Pradesh")) is towns[0]
 
 
-def test_reading_english_aloud_does_not_change_the_reply_language(call):
+def test_the_reply_follows_a_change_of_language_except_for_a_letter(call):
     call.heard("kn-IN")
+    call.languages_used.append("kn-IN")
     call.heard("en-IN")
-    assert "reply in Kannada" in reminder(call)
-    call.indian_language = None
-    assert "Reply in English." in reminder(call)
+    say(call, "elder", "Please phone a repair shop")
+    assert reminder(call).endswith("was in another language.")
+    assert "Reply in English only" in reminder(call).replace("So reply", "Reply")
+    assert "reading a letter" not in reminder(call)
+    say(call, "elder", "Dear pensioner, your life certificate is due. " * 3)
+    assert "reading a letter aloud, use explain_document with kn-IN" in reminder(call)
+
+
+async def test_stopping_a_form_does_not_end_the_call(call, settings, outbound, monkeypatch):
+    async def decide_all(*_):
+        return {"forget": {"the_person": 0.0}, "elder": {"something_else": 0.9}}
+
+    monkeypatch.setattr(checks, "decide_all", decide_all)
+    toolbox = elder_toolbox(call, settings, outbound)
+    say(call, "elder", "Let us stop the form")
+    wish = {"elders_words": "Let us stop", "why": "they_asked_to_hang_up"}
+    assert "stay on the line" in (await toolbox.execute("hang_up", wish))["error"]
+    assert (await toolbox.execute("hang_up", wish))["done"]  # The check can be wrong.
 
 
 def test_errands_follow_up_but_do_not_go_on_forever(call):
@@ -1128,6 +1144,10 @@ async def test_the_elder_is_asked_before_the_place_is_phoned(call, settings, out
     # Everything in one go, together with whether to call this place at all.
     assert "patient's age; which day" in asked and "if you should call" in asked
     assert "about to phone City Hospital" in reminder(call)
+    say(call, "agent", "How old is the patient, and which day?")
+    assert "asked the elder twice" not in reminder(call)
+    say(call, "agent", "And which day?")
+    assert "asked the elder twice" in reminder(call)  # Else it kept asking and never phoned.
     call.last_heard = time.monotonic()  # They answered only a part.
     asked = (await toolbox.execute("make_phone_call", picked))["error"]
     assert "which day" in asked and "age" not in asked
@@ -1371,19 +1391,27 @@ async def test_a_guessed_town_is_never_looked_up(call, settings, outbound):
 
 
 @pytest.mark.parametrize(
-    ("words", "refused"),
+    ("words", "judged_a_name", "refused"),
     [
-        ("My name is Kumta", True),
-        ("ನನ್ನ ಹೆಸರು ಕುಮ್ಟಾ", True),
-        ("I live in Kumta", False),
-        ("कुमटा में मौसम कैसा है", False),
+        ("My name is Kumta", 0.9, True),
+        ("ನನ್ನ ಹೆಸರು ಕುಮ್ಟಾ", 0.9, True),
+        ("My name is Kamala. I live in Kumta", 0.1, False),  # Both in one breath.
+        ("I live in Kumta", None, False),
+        ("कुमटा में मौसम कैसा है", None, False),
+        ("My name is Kumta", None, False),  # Rather a wrong town than none at all, if unsure.
     ],
 )
-def test_a_name_is_not_a_town(call, words, refused):
+async def test_a_name_is_not_a_town(call, settings, monkeypatch, words, judged_a_name, refused):
+    async def decide(*_):
+        if judged_a_name is None:
+            raise RuntimeError
+        return {"their_name": judged_a_name}
+
+    monkeypatch.setattr(checks, "decide", decide)
     say(call, "elder", words)
     # The label is not trusted on its own, whichever way it is wrong.
     label = "they_named_this_place" if refused else "they_did_not_say_where"
-    assert bool(checks.guessed_place(call, "Kumta", label)) == refused
+    assert bool(await checks.guessed_place(settings, call, "Kumta", label)) == refused
 
 
 async def test_a_shared_document_is_not_taken_for_one_read_aloud(call, settings, outbound):
@@ -1472,6 +1500,7 @@ def test_spelling_in_english_letters():
     assert in_english_letters("ಮದ್ದೂರಿನಲ್ಲಿ ಮಳೆ, BTM") == "maddurinalli male, BTM"
     assert in_english_letters("ಬೆಂಗಳೂರು") == "bengaluru"
     assert in_english_letters("मुंबई") == "munbai"
+    assert in_english_letters("डॉक्टर, मैसूर") == "doktar, maisur"
 
 
 def answering(monkeypatch, bodies):

@@ -97,7 +97,7 @@ def maps_tools(call: Call, settings: Settings) -> list[Tool]:
     async def directions(
         start: str, start_from: str, destination: str, travel_by: str, leave_at: str = "now"
     ) -> Result:
-        if problem := guessed_place(call, start, start_from):
+        if problem := await guessed_place(settings, call, start, start_from):
             return {"error": problem}
         for place in (start, destination):
             if problem := misheard_place(call, place):

@@ -118,6 +118,7 @@ def answers(monkeypatch):
         nothing = dict.fromkeys(
             ("finished", "later", "something_else", "next", "asks", "yes", "other"), 0.0
         )
+        given.setdefault("matter", {"form": 1.0})
         return {key: nothing | {"here": 0.1} | given.get(key, {}) for key in questions}
 
     async def chat(*_, **__):
@@ -162,6 +163,37 @@ async def test_a_box_left_for_later_comes_back_at_the_end(answers):
     assert (await follow(Settings(), back, "Write it.", "Done")).finished
     answers["about"], answers["back"] = {}, {"yes": 0.9}
     assert (await follow(Settings(), after, "Write it.", "Back to that one")).at == 3
+
+
+async def test_a_form_that_was_put_away_stays_away_until_they_come_back(answers):
+    answers["matter"] = {"form": 0.0, "stop": 0.9}
+    away = await follow(Settings(), guide(1, {0}), "Write it.", "Let us stop the form")
+    assert (away.at, away.talking_of_it) == (1, False)
+    assert "Say nothing about it" in about_the_form(away) and "What it" not in about_the_form(away)
+    # Without this, a phone number for a repair shop was taken for one on the form.
+    answers["matter"], answers["about"] = {"form": 1.0}, {"finished": 0.9}
+    answers["returns"] = {"elsewhere": 0.9}
+    still = await follow(Settings(), away, "What is your number?", "It is 123")
+    assert (still.at, still.done, still.talking_of_it) == (1, {0}, False)
+    answers["returns"] = {"goes_on": 0.9}
+    back = await follow(Settings(), still, "They come at ten.", "Now the form again")
+    assert (back.at, back.done, back.talking_of_it, back.moved) == (1, {0}, True, True)
+
+
+async def test_leaving_one_box_for_later_does_not_put_the_form_away(answers):
+    answers["matter"], answers["about"] = {"form": 0.2, "stop": 0.8}, {"later": 0.9}
+    after = await follow(Settings(), guide(1, {0}), "Write it.", "Leave this one for later")
+    assert (after.at, after.later, after.talking_of_it) == (2, {1}, True)
+
+
+async def test_a_second_look_finds_the_box_that_they_mean(answers):
+    answers["another"] = {"yes": 0.9}
+    answers["wanted"] = {"box_3": 0.2, "box_4": 0.15}  # Several nearly fit.
+    answers["which"] = {"box_4": 0.6, "box_3": 0.3}
+    words = "Where does my pension go?"
+    assert (await follow(Settings(), guide(1, {0}), "Write it.", words)).at == 4
+    answers["which"] = {"none": 0.9}
+    assert (await follow(Settings(), guide(1, {0}), "Write it.", words)).at == 1
 
 
 async def test_what_they_do_not_have_settles_the_boxes_about_it(answers):

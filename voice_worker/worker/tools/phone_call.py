@@ -8,7 +8,7 @@ from purti_shared.documents import LANGUAGE_NAMES
 
 from ..checks import prepare_call
 from ..outbound import Errand, OutboundCalls, same_place
-from ..state import Call, secret_in
+from ..state import Call, secret_in, was_said
 from .registry import Result, Tool
 
 # Labels the model is good at choosing. The code decides what each of them allows.
@@ -144,7 +144,11 @@ def phone_call_tools(call: Call, outbound: OutboundCalls, settings: Settings) ->
         if refusal := cannot_help_the_ill():
             return {"error": refusal}
         # In a long call the model may go back to an old wish instead of hearing the new one.
-        stale = not call.news_came and not call.elder_said(elders_words, just_now=True)
+        latest = call.latest_words()
+        is_latest = call.elder_said(elders_words, just_now=True) or (
+            was_said(latest, [elders_words]) if latest else False  # Together with earlier ones.
+        )
+        stale = not call.news_came and not is_latest
         if stale and first_time("call"):
             return {
                 "error": "Not called yet. The elder's latest words were: "
@@ -155,6 +159,7 @@ def phone_call_tools(call: Call, outbound: OutboundCalls, settings: Settings) ->
         if secret := secret_in(f"{who} {goal} {background}"):
             return {"error": f"Not called yet. {_KEEP_SECRET.format(secret)}"}
         if (problem := _odd_phone_number(f"{goal} {background}")) and first_time("number"):
+            call.call_planned = who, len(call.transcript)  # Their next words are for this call.
             return {"error": f"Not called yet. {problem} Ask the elder to say it again slowly."}
         # If the elder has spoken since then, they have had their say.
         had_their_say = asked_at is not None and call.last_heard > asked_at

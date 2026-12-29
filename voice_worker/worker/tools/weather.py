@@ -44,7 +44,9 @@ _SKY = (
 
 def weather_tool(call: Call, settings: Settings) -> Tool:
     async def weather_and_time(town: str, region: str, town_from: str) -> Result:
-        if problem := guessed_place(call, town, town_from) or misheard_place(call, town):
+        if problem := await guessed_place(settings, call, town, town_from) or misheard_place(
+            call, town
+        ):
             return {"error": problem}
         town = _NEW_NAMES.get(town.strip().lower(), town.strip())
         async with httpx.AsyncClient(timeout=6) as client:

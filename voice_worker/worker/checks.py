@@ -225,8 +225,9 @@ _PROMISE = """This is the end of a conversation between Purti, a voice assistant
 person. Lines in brackets show what Purti really did. Look only at Purti's last line.
 - starts_something_now: true if Purti says there that it is doing something, or will do it now, \
 such as phoning, searching, checking or hanging up. false if it only gives information, asks \
-something, offers something, or says goodbye. Telling the elder to do something, such as calling \
-112, is not Purti doing it.
+something, offers something, or says goodbye. Also false for what is done just by saying it, such \
+as noting or remembering something, waiting, or stopping, closing or putting away a form or a \
+topic. Telling the elder to do something, such as calling 112, is not Purti doing it.
 - what: what it says it is doing, in a few words.
 - needs_elders_answer_first: true if Purti asks in that line whether to do it, or needs something \
 from the elder first.
@@ -545,9 +546,29 @@ def _has_come_up(call: Call, place: str) -> bool:
     return any(call.has_come_up(name) for name in [place, *other_names])
 
 
-def guessed_place(call: Call, place: str, source: str) -> str:
+_NAME_OR_PLACE = {
+    "type": "choice",
+    "instructions": "An elderly person in India said `words` to a voice assistant. What is "
+    "`word` in them? It may be spelt differently there or in other letters.",
+    "criteria": {
+        "their_name": "what they are called: the word that they give as their name",
+        "a_place": "where they live, are, come from or go to, or want to know something about, "
+        "even if they also say their name",
+    },
+}
+
+
+async def guessed_place(settings: Settings, call: Call, place: str, source: str) -> str:
     """The label alone is not enough: a name was taken for a town, and a clear town doubted."""
-    if call.is_a_name(place):
+    lines = call.lines_with_a_name(place)
+    if lines and await _is_likely(
+        settings,
+        {"word": place, "words": " ".join(lines)},
+        _NAME_OR_PLACE,
+        "their_name",
+        0.5,
+        False,
+    ):
         return f"Not looked up, because {place} is their name, not a place. Ask which town."
     if source == "they_did_not_say_where" and not _has_come_up(call, place):
         return "Not looked up, because they did not say where. Ask them in a few words which town."
@@ -614,7 +635,10 @@ async def spoken_language(settings: Settings, text: str, heard_as: Language) -> 
     evidence, _, name = answer.rpartition("|")
     # The model sometimes translates the sentence, and then names the language of its translation.
     language = languages.get(name.strip(" ."))
-    if language is None or not (was_said(evidence, [text]) or is_within(evidence, text)):
+    is_proven = was_said(evidence, [text]) or is_within(evidence, text)
+    # "Is there" sounds like "ij deyar" once it is written in Hindi letters, so it is not found.
+    may_be_respelt = evidence.isascii() and not text.isascii()
+    if language is None or not (is_proven or may_be_respelt):
         return None
     if language == heard_as:
         return language
@@ -623,21 +647,34 @@ async def spoken_language(settings: Settings, text: str, heard_as: Language) -> 
     sure = await _ask_for_a_line(settings, f"{about} {_WHICH.format(**names)}", text)
     if sure.strip(" .") != names["after"]:
         return None
-    sounds_like_it = await _is_likely(
-        settings, text, _WHO_SPEAKS_WHAT, names["after"], _LIKELY_THE_LANGUAGE
+    # English in Hindi letters looks like Hindi, and is only recognised by its sounds.
+    spellings = {text, in_english_letters(text)}
+    sounds_like_it = await asyncio.gather(
+        *(
+            _is_likely(
+                settings, words, _WHO_SPEAKS_WHAT, names["after"], _LIKELY_THE_LANGUAGE, is_proven
+            )
+            for words in spellings
+        )
     )
-    return language if sounds_like_it else None
+    return language if any(sounds_like_it) else None
 
 
 async def _is_likely(
-    settings: Settings, words: str, question: dict[str, Any], answer: str, enough: float
+    settings: Settings,
+    words: str | dict[str, str],
+    question: dict[str, Any],
+    answer: str,
+    enough: float,
+    otherwise: bool = True,  # The checks before this one have mostly agreed already.
 ) -> bool:
     try:
         async with asyncio.timeout(_SECONDS_FOR_A_LINE):
-            return (await decide(settings, {"words": words}, question))[answer] >= enough
+            state = {"words": words} if isinstance(words, str) else words
+            return (await decide(settings, state, question))[answer] >= enough
     except Exception as error:
         logger.warning("A quick check did not work: %s", type(error).__name__)
-        return True  # The checks before this one have already agreed.
+        return otherwise
 
 
 async def _ask_for_a_line(settings: Settings, prompt: str, text: str) -> str:
@@ -740,12 +777,13 @@ _IS_IT_OVER = {
     "elder": {
         "type": "choice",
         "instructions": "`elder` is on a phone call with a voice assistant, which can also phone "
-        "shops and offices. What do these words want to end?",
+        "shops and offices, and help with forms. What do these words want to end?",
         "criteria": {
             "this_call": "This conversation: hang up, cut the call, put the phone down, that is "
             "all for now, or a goodbye to the assistant. No other place is named",
             "a_call_to_a_place": "A call to a shop, clinic, office or somebody else",
-            "something_else": "Something other than a call, such as a long answer or a topic",
+            "something_else": "Only what they are doing or talking about now, not the call: a "
+            "form or paper to close, put aside or do later, a topic to leave, a long answer",
             "nothing": "Nothing: a greeting, a question, a request, thanks or okay",
         },
     },
@@ -760,8 +798,9 @@ _IS_IT_OVER = {
         },
     },
 }
+_LIKELY_SOMETHING_ELSE = 0.4
 _SURELY_OVER = 0.8
-_PROBABLY_STOPS = 0.7  # Enough if Purti has said goodbye too.
+_PROBABLY_STOPS = 0.65  # Enough if Purti has said goodbye too.
 
 
 _ABOUT_FORGETTING = {
@@ -782,16 +821,20 @@ _SURELY_FORGET = 0.8
 _SURELY_WANTS_TO_STOP = 0.93  # Purti did not take it as a goodbye, so only step in if it is plain.
 
 
-async def wants_to_be_forgotten(settings: Settings, elder: str) -> bool:
+async def before_hanging_up(settings: Settings, elder: str) -> Literal["forget", "stay", ""]:
+    """Whether these words ask for something else than to end the call, or for more than that."""
     if not elder.strip():
-        return False
+        return ""
+    questions = {"forget": _ABOUT_FORGETTING, "elder": _IS_IT_OVER["elder"]}
     try:
         async with asyncio.timeout(_SECONDS_FOR_A_LINE):
-            answers = await decide_all(settings, {"elder": elder}, {"forget": _ABOUT_FORGETTING})
+            answers = await decide_all(settings, {"elder": elder}, questions)
     except Exception as error:
-        logger.warning("Could not tell whether to forget someone: %s", type(error).__name__)
-        return False
-    return answers["forget"]["the_person"] >= _SURELY_FORGET
+        logger.warning("Could not tell whether to hang up: %s", type(error).__name__)
+        return ""
+    if answers["forget"]["the_person"] >= _SURELY_FORGET:
+        return "forget"
+    return "stay" if answers["elder"]["something_else"] >= _LIKELY_SOMETHING_ELSE else ""
 
 
 async def left_undone(

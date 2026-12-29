@@ -2,7 +2,7 @@
 
 from purti_shared.config import Settings
 
-from ..checks import wants_to_be_forgotten
+from ..checks import before_hanging_up
 from ..language import GOODBYE
 from ..outbound import OutboundCalls
 from ..state import Call
@@ -21,13 +21,18 @@ def hang_up_tool(call: Call, settings: Settings, outbound: OutboundCalls) -> Too
         if why not in _ENDS or not call.elder_said(elders_words, just_now=True):
             return {"error": "Not ended. They have not asked to stop talking, so reply to them."}
         # Hanging up is the last thing Purti does, so what they asked for must be done by now.
-        forget = ("forget", call.last_heard)
-        if (
-            not call.forget
-            and call.doubted[forget] < _TIMES_TO_REFUSE
-            and await wants_to_be_forgotten(settings, call.latest_words())
-        ):
-            call.doubted[forget] += 1
+        doubt = ("hang up now", call.last_heard)
+        problem = ""
+        if call.doubted[doubt] < _TIMES_TO_REFUSE:
+            problem = await before_hanging_up(settings, call.latest_words())
+        if problem == "stay" and not call.doubted[doubt]:
+            call.doubted[doubt] += 1
+            return {
+                "error": "Not ended. They want to stop what you were doing or talking about, not "
+                "this call. Say in a few words that you leave it, and stay on the line."
+            }
+        if problem == "forget" and not call.forget:
+            call.doubted[doubt] += 1
             return {
                 "error": "Not ended yet. They asked you to forget them, and nothing has been "
                 "deleted. Use forget_everything first. Then hang up only if they asked for that "

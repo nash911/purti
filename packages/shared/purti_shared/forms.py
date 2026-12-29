@@ -108,7 +108,9 @@ Make up no example and assume nothing about the person.
 
 One line of the form can hold several questions: "Phone ____ City ____" is two. Several lines can \
 be one question: its tick boxes often go on over the next lines, and a tick box is never a \
-question of its own. A blank that belongs to one tick box, such as "Other: ____", is one of its \
+question of its own. The same amount or detail with one blank for each currency, unit or language \
+to choose from is one question too: its label is the printed heading of those blanks, and they are \
+its lines. A blank that belongs to one tick box, such as "Other: ____", is one of its \
 choices. If tick boxes have no question before them, the label is the first of them, and the \
 choices are all of them. A number over many different questions is a heading, not a question.
 Before the first question of each part of the form, write its printed heading after a #.
