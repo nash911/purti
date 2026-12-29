@@ -10,6 +10,7 @@ import httpx
 
 from purti_shared.config import Settings
 
+from ..clock import clock_time
 from .registry import Result, Tool
 
 _INDIA = ZoneInfo("Asia/Kolkata")
@@ -115,4 +116,4 @@ def _when(starts: str) -> str:
     start = (start if start.tzinfo else start.replace(tzinfo=UTC)).astimezone(_INDIA)
     ahead = (start.date() - datetime.now(_INDIA).date()).days
     day = {-1: "Yesterday, ", 0: "Today, ", 1: "Tomorrow, "}.get(ahead, "")
-    return f"{day}{start:%A %d %B, %I:%M %p}"
+    return f"{day}{start:%A %d %B}, {clock_time(start)}"

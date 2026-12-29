@@ -9,6 +9,7 @@ import httpx
 from purti_shared.config import Settings
 
 from ..checks import CITY_NAMES, misheard_place
+from ..clock import clock_time
 from ..state import Call
 from .registry import Result, Tool
 
@@ -226,7 +227,8 @@ def _describe(train: dict) -> str:
     hours, minutes = divmod(train["duration"], 60)
     return (
         f"{train['train']['number']} {train['train']['name']}: leaves {train['from']['name']} "
-        f"{train['from']['departure']}, reaches {train['to']['name']} {train['to']['arrival']}, "
+        f"{clock_time(train['from']['departure'])}, reaches {train['to']['name']} "
+        f"{clock_time(train['to']['arrival'])}, "
         f"{hours} hours {minutes} minutes"
     )
 
@@ -244,9 +246,10 @@ def _at_station(route: list[dict], wanted: str, late: int) -> str:
             break
         expected = datetime.fromisoformat(planned) + timedelta(minutes=late)
         platform = f", platform {stop['platform']}" if stop.get("platform") else ""
-        return f"Expected at {stop['stationName']} on {expected:%A at %I:%M %p}{platform}."
+        when = f"{expected:%A} at {clock_time(expected)}"
+        return f"Expected at {stop['stationName']} on {when}{platform}."
     return f"This train does not stop at {wanted}, as far as is known."
 
 
 def _clock(moment: str | None) -> str | None:
-    return f"{datetime.fromisoformat(moment).astimezone(_INDIA):%I:%M %p}" if moment else None
+    return clock_time(datetime.fromisoformat(moment).astimezone(_INDIA)) if moment else None

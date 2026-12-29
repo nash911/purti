@@ -7,6 +7,11 @@ import re
 _HUNDREDS = "ನೂರ ಇನ್ನೂರ ಮುನ್ನೂರ ನಾನೂರ ಐನೂರ ಆರುನೂರ ಏಳುನೂರ ಎಂಟುನೂರ ಒಂಬೈನೂರ".split()
 _TENS = "ಹತ್ತು ಇಪ್ಪತ್ತು ಮೂವತ್ತು ನಲವತ್ತು ಐವತ್ತು ಅರವತ್ತು ಎಪ್ಪತ್ತು ಎಂಬತ್ತು ತೊಂಬತ್ತು".split()
 
+# It also adds the word for hours to 7:00 itself, and then says it twice.
+_FULL_HOUR = re.compile(
+    r"(?<![\d:])(\d{1,2}):00(?!\d|\s*[AaPp]\.?[Mm])(?:\s*(ಗಂಟೆ|ಕ್ಕೆ|ಗೆ(?![\u0c80-\u0cff])))?"
+)
+
 _KANNADA = re.compile(r"[\u0c80-\u0cff]")
 # Amounts, not parts of times, decimals, dates, codes or phone numbers.
 _AMOUNT = re.compile(
@@ -16,7 +21,14 @@ _AMOUNT = re.compile(
 
 async def speakable(text: str, _type: object = None) -> str:
     """A text transform for the voice only. Transcripts and the page keep the digits."""
-    return _AMOUNT.sub(_in_words, text) if _KANNADA.search(text) else text
+    if not _KANNADA.search(text):
+        return text
+    return _AMOUNT.sub(_in_words, _FULL_HOUR.sub(_full_hour, text))
+
+
+def _full_hour(match: re.Match) -> str:
+    ending = "ಗೆ" if match[2] in ("ಕ್ಕೆ", "ಗೆ") else ""
+    return f"{match[1]} ಗಂಟೆ{ending}"
 
 
 def _in_words(match: re.Match) -> str:

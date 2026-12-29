@@ -40,6 +40,7 @@ from .checks import (
     spoken_language,
     unkept_promise,
 )
+from .clock import clock_time
 from .form_filling import FormGuide, about_the_form, follow
 from .language import (
     ARE_YOU_THERE,
@@ -347,7 +348,9 @@ def elder_toolbox(call: Call, settings: Settings, outbound: OutboundCalls) -> To
 
 def elder_prompt(known: str, toolbox: Toolbox, demo: bool = False) -> str:
     now = datetime.now(_INDIA)
-    today = f"This call started on {now:%A, %d %B %Y, %I:%M %p}, India.\n{coming_days(now)}"
+    today = (
+        f"This call started on {now:%A, %d %B %Y}, {clock_time(now)}, India.\n{coming_days(now)}"
+    )
     parts = [
         SYSTEM_PROMPT,
         f"# Right now\n{today}",
@@ -533,7 +536,7 @@ def reminder(call: Call, outbound: OutboundCalls | None = None, can_search: bool
             f"what they did not ask.{new_words}"
         )
     return (
-        f"In India it is now {now_there:%I:%M %p} on {now_there:%A, %d %B}, and tomorrow is "
+        f"In India it is now {clock_time(now_there)} on {now_there:%A, %d %B}, and tomorrow is "
         f"{now_there + timedelta(days=1):%A, %d %B}. {last_night}{tasks}{phone_call} "
         f"{_about_papers(call)}{_about_a_planned_call(call)}{now}{ending}{name}{reply} "
         "If they doubt a fact, check it again with a tool instead of repeating it. If "
@@ -785,7 +788,9 @@ def _outbound_tools(
             return {"error": "Not said. The elder did not tell you this. Use ask_elder."}
         if language_of(words) not in (language, None):
             return {"error": _wrong_script(language)}
-        if problem := await _doubt_about(outbound, call, words, settings):
+        kind, problem = await _doubt_about(outbound, call, words, settings)
+        if problem:
+            call.show("held_back", {"kind": kind})
             return {"error": f"Not said. {problem}"}
         outbound.place_must_hear = False
         if language != call.language:
@@ -892,12 +897,17 @@ def _wrong_script(language: Language) -> str:
     return f"Not said. Write it in {LANGUAGE_NAMES[language]}, in its own script, and try again."
 
 
-async def _doubt_about(outbound: OutboundCall, call: Call, words: str, settings: Settings) -> str:
-    """What a place is told is acted on at once, so look before it is said."""
+async def _doubt_about(
+    outbound: OutboundCall, call: Call, words: str, settings: Settings
+) -> tuple[str, str]:
+    """What a place is told is acted on at once, so look before it is said.
+
+    Returns the kind of problem, which the live panel shows, and what Purti should do.
+    """
     if outbound.on_hold or outbound.unwanted:
-        return ""
+        return "", ""
     if secret := secret_in(words):
-        return f"Never tell anyone a {secret}, whoever asks. Refuse politely."
+        return "secret", f"Never tell anyone a {secret}, whoever asks. Refuse politely."
     errand, parent = outbound.errand, outbound.parent
     from_elder = [errand.goal, errand.background, errand.elder, *parent.journal[-40:]]
     known = "\n".join([*from_elder, *outbound.news, *call.facts[-10:]])
@@ -908,15 +918,15 @@ async def _doubt_about(outbound: OutboundCall, call: Call, words: str, settings:
     sources = [outbound_prompt(errand), known, *parent.papers, *parent.facts, parent.known, line]
     kind, advice = await problem_with_words(settings, words, known, line, sources)
     if kind == "price" and not outbound.can_ask_elder:
-        return ""
+        return "", ""
     # A wrong number does harm every time. The other doubts can be wrong, so each comes only once,
     # or again once the elder has been asked or has said something else.
     since = (outbound.questions_asked, parent.last_heard) if kind == "price" else ""
     doubt = f"words: {kind} {since}"
     if kind != "number" and doubt in outbound.second_looks:
-        return ""
+        return "", ""
     outbound.second_looks.add(doubt)
-    return advice
+    return kind, advice
 
 
 async def _second_look(

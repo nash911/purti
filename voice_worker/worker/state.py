@@ -6,6 +6,7 @@ import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from difflib import SequenceMatcher, get_close_matches
 from typing import Any
 from unicodedata import digit, name
@@ -310,9 +311,17 @@ class Call:
             language=language,
             payload=payload or {},
         )
-        if self.panels:
-            self.panels.show(self.session_id, event.model_dump(mode="json"))
+        self._show(event.model_dump(mode="json"))
         self.save(record_event(self.store, event))
+
+    def show(self, what: str, payload: dict[str, Any]) -> None:
+        """Something that is only for the live panel, and is not kept."""
+        self._show({"event_type": what, "session_id": self.session_id, "payload": payload})
+
+    def _show(self, message: dict[str, Any]) -> None:
+        if self.panels:
+            at = datetime.now(UTC).isoformat(timespec="milliseconds")
+            self.panels.show(self.session_id, message | {"at": at})
 
     def save(self, write: Coroutine[Any, Any, Any]) -> None:
         """Run a database write in the background. Writes keep their order."""

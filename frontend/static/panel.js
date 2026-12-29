@@ -31,6 +31,15 @@ const TOOLS = {
 // What is worth showing of a tool's arguments, in this order.
 const DETAILS = ["query", "looking_for", "team", "train", "start", "destination", "date", "town", "name", "where", "who", "goal", "content"];
 
+// Why Purti did not say something to a place. The words themselves never reach this page.
+const HELD_BACK = {
+  secret: "Purti did not give out a PIN, OTP, password or card number",
+  number: "Purti held back a number that you never gave",
+  price: "Purti needs your yes before it agrees to this",
+  line: "Purti stopped itself from promising that you are on the line",
+};
+const running = {}; // The rows of tools that have not finished, by name.
+
 let place = "The place";
 let audio = null;
 let volume = null;
@@ -103,11 +112,15 @@ const SHOW = {
     const details = payload.private
       ? "details kept private"
       : DETAILS.filter((key) => payload[key] && payload[key] !== "any").slice(0, 3).map((key) => payload[key]).join(", ");
-    add("tool", make("span", "", TOOLS[text] || "Working on it"), make("span", "details", details));
+    const row = add("tool", make("span", "", TOOLS[text] || "Working on it"), make("span", "details", details));
+    (running[text] ??= []).push(row);
   },
-  tool_result: ({ payload }) => {
+  tool_result: ({ text, payload }) => {
+    const row = running[text]?.shift();
+    if (payload.latency_ms) row?.append(make("span", "took", `${(payload.latency_ms / 1000).toFixed(1)} s`));
     if (payload.error || payload.ok === false) add("tool failed", make("span", "", "That did not work, so Purti tries another way"));
   },
+  held_back: ({ payload }) => add("held-back", make("strong", "", "Safety check"), make("span", "", HELD_BACK[payload.kind])),
   memory_loaded: () => add("tool", make("span", "", "Remembered what you talked about before")),
   outbound_dialing: ({ text, payload }) => {
     place = text || "The place";
@@ -184,6 +197,7 @@ export function allowSound() {
 
 export function clearPanel() {
   events.replaceChildren();
+  for (const name in running) delete running[name];
   empty.hidden = false;
   setPhone("idle", "No phone call at the moment");
 }

@@ -10,6 +10,7 @@ import httpx
 from purti_shared.config import Settings
 
 from ..checks import CITY_NAMES, PLACE_FROM, guessed_place, misheard_place
+from ..clock import clock_time
 from ..state import Call
 from .registry import Result, Tool
 
@@ -82,14 +83,15 @@ def weather_tool(call: Call, settings: Settings) -> Tool:
             "place": ", ".join(
                 filter(None, (place["name"], place.get("admin1"), place.get("country")))
             ),
-            "local_time_there": f"{local:%A %d %B, %I:%M %p}",
+            "local_time_there": f"{local:%A %d %B}, {clock_time(local)}",
             "now": f"{round(now['temperature_2m'])}°C, {_sky(now['weather_code'])}",
             "days": [
                 f"{_day(date, local)}: {_sky(daily['weather_code'][i])}, "
                 f"{round(daily['temperature_2m_min'][i])} to "
                 f"{round(daily['temperature_2m_max'][i])}°C, chance of rain "
                 f"{daily['precipitation_probability_max'][i] or 0}%, sunrise "
-                f"{daily['sunrise'][i][-5:]}, sunset {daily['sunset'][i][-5:]}"
+                f"{clock_time(daily['sunrise'][i][-5:])}, sunset "
+                f"{clock_time(daily['sunset'][i][-5:])}"
                 for i, date in enumerate(daily["time"])
                 if date >= f"{local:%Y-%m-%d}"  # Just after midnight, yesterday is still there.
             ],

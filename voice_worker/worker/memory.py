@@ -17,6 +17,7 @@ from purti_shared.llm import chat, chat_json
 from purti_shared.models import Language
 
 from .checks import can_be_a_name, doubt_about_name
+from .clock import clock_time
 from .state import Call, was_said
 
 logger = logging.getLogger(__name__)
@@ -224,7 +225,7 @@ def _when(started_at: object) -> str:
     started = (started if started.tzinfo else started.replace(tzinfo=UTC)).astimezone(_INDIA)
     days = (datetime.now(_INDIA).date() - started.date()).days
     day = {0: "today", 1: "yesterday"}.get(days, f"{days} days ago")
-    return f"{started:%A %d %B, %I:%M %p} ({day})"
+    return f"{started:%A %d %B}, {clock_time(started)} ({day})"
 
 
 class _Note(BaseModel):

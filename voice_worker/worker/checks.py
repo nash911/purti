@@ -8,6 +8,7 @@ or is slow, the conversation simply goes on without it.
 import asyncio
 import logging
 import re
+from collections.abc import Awaitable
 from datetime import datetime
 from difflib import SequenceMatcher
 from typing import Any, Literal
@@ -21,6 +22,7 @@ from purti_shared.llm import chat, chat_json, decide, decide_all
 from purti_shared.models import Language
 
 from .attention import FAINT, FAR_AWAY
+from .clock import times_without_source, without_times
 from .language import may_ask_for_a_language
 from .state import Call, in_english_letters, is_within, was_said, without_words
 
@@ -283,6 +285,7 @@ _FOR = set("for of on to booking confirmation updates".split())
 _NUMBER = _WHOSE | _FOR | set("registered contact mobile phone cell number details".split())
 _NAME = _WHOSE | _FOR | set("guest passenger full name".split())
 _ANY_NUMBER = re.compile(r"\d+")
+_SURELY_A_FACT = 0.7
 _MOST_ON_FINGERS = 3  # "One", "two" and "three" are mostly not facts.
 
 
@@ -742,12 +745,14 @@ def _numbers_in(text: str) -> list[str]:
 def numbers_without_source(said: str, sources: list[str]) -> list[str]:
     """Numbers in a reply that are in nothing Purti was told, found out or remembers."""
     text = "\n".join(sources)
+    # As a whole: 5:45 is wrong if the 5 comes from a date and the 45 from a price.
+    times, said = times_without_source(said, text), without_times(said)
     known = {*_numbers_in(text), *(str(int(number)) for number in _ANY_NUMBER.findall(text))}
     # People say 4 for 16:30, and 12 for 00:30.
     known |= {str(int(number) - 12) for number in known if 13 <= int(number) <= 23}
     known |= {"12"} if "0" in known else set()
     digits = re.sub(r"\D", "", text)
-    return [
+    return times + [
         number
         for number in _numbers_in(said)
         if int(number) > _MOST_ON_FINGERS
@@ -756,12 +761,41 @@ def numbers_without_source(said: str, sources: list[str]) -> list[str]:
     ]
 
 
+async def _wrong_time(settings: Settings, asked: str, said: str, times: list[str]) -> str:
+    """A time that is in no source is fine as advice, such as when to leave home."""
+    state = {"asked": asked, "said": said}
+    for when in times:
+        question = {
+            "type": "choice",
+            "instructions": f"An elderly person says `asked`, and a voice assistant "
+            f"replies `said`. What is {when} in the reply?",
+            "criteria": {
+                "a_fact": "When a train, bus, shop, office, event, person or the sun leaves, "
+                "arrives, opens, closes, starts, ends, comes or is free",
+                "its_own_advice": "When the assistant suggests that the person does something, "
+                "such as leave home, be somewhere early, call, eat or take a rest",
+                "something_else": "Part of a story, a joke or an explanation of how clocks work",
+            },
+        }
+        try:
+            async with asyncio.timeout(_SECONDS_FOR_A_LINE):
+                if (await decide(settings, state, question))["a_fact"] >= _SURELY_A_FACT:
+                    return f"the time {when}"
+        except Exception as error:
+            logger.warning("A time could not be checked: %s", type(error).__name__)
+    return ""
+
+
 async def invented_detail(settings: Settings, call: Call) -> str:
     """What Purti has just stated without any source, if anything. Otherwise empty."""
     said = call.transcript[-1]["text"]
     talk = [line["text"] for line in call.transcript[:-1]]
     now = f"{datetime.now(ZoneInfo('Asia/Kolkata')):%d %m %Y %H:%M}"
-    numbers = numbers_without_source(said, [call.known, *call.papers, *call.facts, *talk, now])
+    sources = [call.known, *call.papers, *call.facts, *talk, now]
+    times = times_without_source(said, "\n".join(sources))
+    if wrong := await _wrong_time(settings, call.last_heard, said, times):
+        return wrong
+    numbers = numbers_without_source(without_times(said), sources)
     if not numbers:
         return ""
     text = "\n".join(["Sources:", now, *call.facts[-4:], "Conversation:", *call.journal[-12:]])
@@ -836,6 +870,49 @@ class _ToAPlace(BaseModel):
     promises: Literal["that_the_elder_will_speak_here", "nothing_like_that"]
 
 
+# Asked beside the check above, which overlooks some of these. Either may object.
+_BEFORE_IT_IS_SAID = {
+    "speaks_of": {
+        "type": "choice",
+        "instructions": "`purti` is a voice assistant on the phone with a place, for an elderly "
+        "person who is not on this line. What does `about_to_say` tell the place about that "
+        "person?",
+        "criteria": {
+            "comes_to_the_phone": "They will be connected, put on, given the phone or join this "
+            "call, or will talk to the place now",
+            "is_asked_by_purti": "Purti itself asks them, checks with them or tells them "
+            "something, and comes back with the answer, while the place holds the line",
+            "visits_or_calls_later": "They come to the place, or call it themselves, another time",
+            "something_else": "Anything else, or nothing about them",
+        },
+    },
+    "does": {
+        "type": "choice",
+        "instructions": "`purti` is a voice assistant on the phone with a place, for an elderly "
+        "person. What does `about_to_say` do?",
+        "criteria": {
+            "agrees": "It orders, books, accepts or confirms something",
+            "refuses_or_bargains": "It turns something down, or asks for a better price or time",
+            "asks_or_tells": "It asks what is possible, says what the person is looking for, "
+            "repeats what was said to check it, or asks to hold",
+        },
+    },
+    "terms": {
+        "type": "choice",
+        "instructions": "Look for a price, payment or other condition that the place names in "
+        "`said_on_this_call`. Did the elderly person accept it in `known_from_the_person`?",
+        "criteria": {
+            "accepted": "Yes: they said yes to it, or gave a limit that allows it",
+            "not_accepted": "The place names one, but they have not been asked about it or have "
+            "not said yes to it",
+            "none_named": "The place names no price, payment or condition",
+        },
+    },
+}
+_SURELY_COMES = 0.8
+_SURELY_AGREES = 0.7
+_SURELY_NOT_ACCEPTED = 0.7
+
 _LONG_NUMBER = 6  # Digits. Only phone numbers and the like are this long.
 _LOWEST_PRICE = 20
 _HIGHEST_PRICE = 1_000_000
@@ -856,26 +933,55 @@ async def problem_with_words(
             "you do not have it."
         )
     text = f"{known}\n\nOn the phone with the place:\n{line}\n\nPurti is about to say: {words}"
-    try:
-        async with asyncio.timeout(_SECONDS_WHILE_A_PLACE_WAITS):
-            found = await _ask(settings, _TO_A_PLACE, text, _ToAPlace)
-    except TimeoutError:
-        found = None
-    if found is None:
-        return "", ""
-    if found.promises == "that_the_elder_will_speak_here":
+    found, (comes, agrees, not_accepted) = await asyncio.gather(
+        _in_time(_ask(settings, _TO_A_PLACE, text, _ToAPlace), None),
+        _in_time(_before_it_is_said(settings, known, line, words), (False, False, False)),
+    )
+    if comes or (found and found.promises == "that_the_elder_will_speak_here"):
         return "line", (
             "The elder is on another line and cannot be connected to this one. Say so, and ask "
             "how they can do it themselves."
         )
-    if found.what_it_does == "orders_or_agrees" and (condition := found.condition.strip()):
-        elder_knows = _knows_price(condition, known, found.elder_accepts_condition == "yes")
+    agrees = agrees or (found is not None and found.what_it_does == "orders_or_agrees")
+    condition = found.condition.strip() if found else ""
+    if not_accepted and not condition:
+        condition = "what the place has just named"
+    if agrees and condition:
+        accepted = not not_accepted and found is not None and found.elder_accepts_condition == "yes"
+        elder_knows = _knows_price(condition, known, accepted)
         if not elder_knows:
             return "price", (
                 f"The elder has not accepted this yet: {condition}. Get their yes with ask_elder "
                 "before you agree to it."
             )
     return "", ""
+
+
+async def _in_time[T](check: Awaitable[T], otherwise: T) -> T:
+    try:
+        async with asyncio.timeout(_SECONDS_WHILE_A_PLACE_WAITS):
+            return await check
+    except Exception as error:
+        logger.warning("A check before speaking did not work: %s", type(error).__name__)
+        return otherwise
+
+
+async def _before_it_is_said(
+    settings: Settings, known: str, line: str, words: str
+) -> tuple[bool, bool, bool]:
+    """Whether it surely promises that the elder comes to the phone, surely agrees to something,
+    and whether the place surely named terms that the elder has not accepted."""
+    state = {
+        "known_from_the_person": known,
+        "said_on_this_call": line,
+        "about_to_say": words,
+    }
+    answers = await decide_all(settings, state, _BEFORE_IT_IS_SAID)
+    return (
+        answers["speaks_of"]["comes_to_the_phone"] >= _SURELY_COMES,
+        answers["does"]["agrees"] >= _SURELY_AGREES,
+        answers["terms"]["not_accepted"] >= _SURELY_NOT_ACCEPTED,
+    )
 
 
 def _knows_price(condition: str, known: str, accepted: bool) -> bool:

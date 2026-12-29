@@ -22,6 +22,7 @@ from purti_shared.documents import LANGUAGE_NAMES
 from purti_shared.models import Language
 
 from .checks import CITY_NAMES
+from .clock import clock_time
 from .language import STILL_CHECKING, SUPPORTED
 from .state import Call
 from .tasks import update_tasks
@@ -556,7 +557,7 @@ class OutboundCalls:
         times = before.times + 1 if again else 1
         self._phoned[parent.id] = _Phoned(who, time.monotonic(), times, spoke)
         parent.record("outbound_result", "agent", outcome, payload={"to": who})
-        clock = datetime.now(_INDIA).strftime("%I:%M %p")
+        clock = clock_time(datetime.now(_INDIA))
         self._results[parent.id] = f"Your last phone call, to {who}, ended at {clock}: {outcome}"
         parent.journal.append(f"[Phone call to {who} ended. {outcome}]")
         if not parent.forget:

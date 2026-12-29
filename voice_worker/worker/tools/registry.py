@@ -122,15 +122,17 @@ class Toolbox:
             return result
         call.journal.append(f"[Purti used {name}{', which failed' if 'error' in result else ''}]")
         ok = "error" not in result
+        latency_ms = round((time.monotonic() - started) * 1000)
         shown_result = {"ok": ok} if tool.private else result
-        call.record("tool_result", "system", tool.name, payload=shown_result)
+        payload = shown_result | {"latency_ms": latency_ms}
+        call.record("tool_result", "system", tool.name, payload=payload)
         row = {
             "call_id": call.id,
             "tool_name": tool.name,
             "arguments": shown,
             "result": shown_result,
             "ok": ok,
-            "latency_ms": round((time.monotonic() - started) * 1000),
+            "latency_ms": latency_ms,
         }
         call.save(call.store.insert("tool_calls", row))
         return result

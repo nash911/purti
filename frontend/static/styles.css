@@ -331,6 +331,26 @@ button:disabled {
   content: ": ";
 }
 
+.tool .took {
+  margin-left: 0.5rem;
+  padding: 0.1rem 0.5rem;
+  border-radius: 1rem;
+  background: var(--soft);
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+.held-back {
+  padding: 0.5rem 1rem;
+  border-left: 4px solid var(--accent);
+  background: var(--soft);
+}
+
+.held-back strong {
+  display: block;
+  color: var(--accent);
+}
+
 .mark {
   color: var(--muted);
   font-size: 0.95rem;

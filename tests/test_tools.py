@@ -17,6 +17,7 @@ from purti_shared.documents import Explanation
 from worker import checks, session
 from worker.agent import LiteLLMService, _chunks, with_reminder
 from worker.checks import CallCheck, Fact, Page, _Pages, misheard_place
+from worker.clock import clock_time, times_without_source
 from worker.language import STILL_CHECKING, TIME_IS_NEARLY_UP, TIME_IS_UP
 from worker.memory import (
     as_name,
@@ -42,7 +43,7 @@ from worker.tasks import update_tasks
 from worker.tools.cricket import _Scores, cricket_tool
 from worker.tools.maps import _later, maps_tools
 from worker.tools.phone_call import _odd_phone_number
-from worker.tools.registry import MAX_TOOL_USES_PER_TURN, Toolbox
+from worker.tools.registry import MAX_TOOL_USES_PER_TURN, Tool, Toolbox
 from worker.tools.schemes import schemes_tool
 from worker.tools.search_api import find_pages
 from worker.tools.trains import train_tools
@@ -1245,6 +1246,47 @@ def test_numbers_that_nobody_gave_are_noticed():
     assert without("Only 15 minutes, with 2 stops", sources) == ["15"]
 
 
+@pytest.mark.parametrize(
+    ("given", "said"),
+    [
+        ("16:45", "4:45 PM"),
+        ("19:00", "7:00 PM"),
+        ("00:15", "12:15 AM"),
+        ("12:30", "12:30 PM"),
+        ("06:05", "6:05 AM"),
+        ("24:00", "12:00 AM"),
+        ("not known", "not known"),
+    ],
+)
+def test_times_are_given_as_people_say_them(given, said):
+    assert clock_time(given) == said
+
+
+def test_a_time_is_compared_as_a_whole():
+    source = "Leaves 4:45 PM, reaches 19:25. 5 trains, 45 rupees. Open from 10 to 7. Closed 1.30."
+    assert times_without_source("4:45, 7:25, 7:00, 10 o'clock, 1:30", source) == []
+    assert times_without_source("ಸಂಜೆ 5:45 ಕ್ಕೆ, ಇಲ್ಲಾಂದ್ರೆ 6 ಗಂಟೆಗೆ", source) == ["5:45", "6:00"]
+    assert times_without_source("ಇದು 6 ಗಂಟೆ 40 ನಿಮಿಷ ಆಗುತ್ತೆ", source) == []  # How long it takes.
+
+
+async def test_a_wrong_time_is_noticed_but_not_advice(call, settings, monkeypatch):
+    sure = {"a_fact": 0.9}
+
+    async def decide(_settings, _state, _question):
+        return sure
+
+    async def ask(*_):
+        return None
+
+    monkeypatch.setattr(checks, "decide", decide)
+    monkeypatch.setattr(checks, "_ask", ask)
+    call.facts.append("Leaves at 4:45 PM")
+    say(call, "agent", "It leaves at 5:45 in the evening.")
+    assert await checks.invented_detail(settings, call) == "the time 5:45"
+    sure["a_fact"] = 0.1
+    assert await checks.invented_detail(settings, call) == ""
+
+
 async def test_purti_hangs_up_only_when_asked(call, settings, outbound, errand):
     toolbox = elder_toolbox(call, settings, outbound)
     say(call, "elder", "Okay bye, cut the call now")
@@ -1402,7 +1444,7 @@ async def test_cricket_shows_the_match_they_mean_and_asks_rarely(settings, monke
     key = settings.model_copy(update={"cricket_api_key": SecretStr("key")})
     run = cricket_tool(key).run
     found = await run(team="India")
-    assert "Thursday 01 January, 07:00 PM" in found["finished"][0]
+    assert "Thursday 01 January, 7:00 PM" in found["finished"][0]
     assert "India 259/6 (20) against Sri Lanka" in found["finished"][0]
     assert len(found["finished"]) == len(found["coming up"]) == 1
     assert "India" in (await run(team="any"))["finished"][0]
@@ -1433,11 +1475,11 @@ async def test_trains_between_two_towns(trains, monkeypatch):
     trip = {"start": "Bangalore", "destination": "Mysore", "date": "2099-01-31"}
     trip["part_of_day"] = "any"
     found = await trains["trains_between"].run(**trip)
-    assert "leaves A 06:00" in found["trains"][0]
+    assert "leaves A 6:00 AM" in found["trains"][0]
     assert "2 hours 5 minutes" in found["trains"][0]
     before = len(asked)
     later = await trains["trains_between"].run(**trip | {"part_of_day": "evening"})
-    assert [train[:35] for train in later["trains"]] == ["12345 Demo Express: leaves A 18:00,"]
+    assert [train[:36] for train in later["trains"]] == ["12345 Demo Express: leaves A 6:00 PM"]
     none = await trains["trains_between"].run(**trip | {"part_of_day": "afternoon"})
     assert "None leave in the afternoon" in none["advice"] and none["how_many"] == 2
     assert len(asked) == before + 2  # The stations are known by now.
@@ -1661,6 +1703,79 @@ async def test_numbers_and_prices_the_elder_does_not_know_are_not_told(settings,
     assert await problem("Yes, book it", "Elder: one is enough", []) == "price"
     assert await problem("Yes, book it", "Purti: It costs 600. Elder: yes", []) == ""
     assert await problem("Yes, book it", "Elder: up to 800 rupees", []) == ""
+
+
+@pytest.mark.parametrize(
+    ("comes", "agrees", "not_accepted", "model_answers", "kind"),
+    [
+        (0.9, 0.0, 0.0, True, "line"),
+        (0.6, 0.0, 0.0, True, ""),
+        (0.0, 0.9, 0.9, True, "price"),
+        (0.0, 0.9, 0.9, False, "price"),  # The other check is late or down.
+        (0.0, 0.9, 0.1, False, ""),
+        (0.0, 0.1, 0.9, True, ""),
+        (None, None, None, True, ""),  # Prism is down.
+    ],
+)
+async def test_either_check_can_stop_what_purti_says_to_a_place(
+    settings, monkeypatch, comes, agrees, not_accepted, model_answers, kind
+):
+    async def ask(_settings, _prompt, _text, model):
+        if not model_answers:
+            raise TimeoutError
+        return model(
+            what_it_does="only_asks_or_tells",
+            condition="pay in advance",
+            elder_accepts_condition="yes",
+            promises="nothing_like_that",
+        )
+
+    async def decide_all(*_):
+        if comes is None:
+            raise RuntimeError
+        return {
+            "speaks_of": {"comes_to_the_phone": comes},
+            "does": {"agrees": agrees},
+            "terms": {"not_accepted": not_accepted},
+        }
+
+    monkeypatch.setattr(checks, "_ask", ask)
+    monkeypatch.setattr(checks, "decide_all", decide_all)
+    assert (await checks.problem_with_words(settings, "Yes, do it", "", "", []))[0] == kind
+
+
+async def test_the_page_sees_that_something_was_held_back_but_not_what(call, outbound, errand):
+    shown = []
+
+    class Page:
+        def show(self, _session, message):
+            shown.append(message)
+
+    errand.line.panels = Page()
+    tools = Toolbox(
+        errand.line, _outbound_tools(errand.running, outbound, errand.line, None, SETTINGS)
+    )
+    secret = SPEAK | {"words": "The OTP is 482913"}
+    assert "error" in await tools.execute("speak", secret)
+    assert [message["payload"] for message in shown] == [{"kind": "secret"}]
+    assert "482913" not in str(shown) and shown[0]["at"]
+
+
+async def test_the_page_sees_when_things_happen_and_how_long_tools_take(call):
+    shown = []
+
+    class Page:
+        def show(self, _session, message):
+            shown.append(message)
+
+    async def look(**_):
+        return {"found": 1}
+
+    call.panels = Page()
+    await Toolbox(call, [Tool(name="look", description="", run=look)]).execute("look", {})
+    assert [message["event_type"] for message in shown] == ["tool_call", "tool_result"]
+    assert all(message["at"] for message in shown)
+    assert shown[1]["payload"]["latency_ms"] >= 0
 
 
 async def test_the_elder_is_told_only_what_a_place_really_said(settings, monkeypatch):
