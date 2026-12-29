@@ -94,15 +94,8 @@ h3 {
 }
 
 .logo {
-  width: 3.1rem;
-  fill: var(--accent);
-  stroke: var(--bg);
-  stroke-width: 3.6;
-  stroke-linecap: round;
-}
-
-.logo rect {
-  stroke: none;
+  width: auto;
+  height: 4.4rem;
 }
 
 .tagline {
