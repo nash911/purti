@@ -86,6 +86,8 @@ class Call:
     say: Callable[[dict[Language, str]], Awaitable[None]] | None = None
     # Waits until nobody is speaking. Set once the call is running.
     quiet: Callable[[], Awaitable[None]] | None = None
+    # Ends this call once everything has been said. Set once the call is running.
+    end: Callable[[], Awaitable[None]] | None = None
     last_heard: float = 0.0  # When the other person last spoke, on the monotonic clock.
     by_phone: bool = False
     over: bool = False  # Nobody is on the line any more, though something may still be saving.

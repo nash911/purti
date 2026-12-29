@@ -443,6 +443,46 @@ async def test_forgetting_deletes_everything(call, settings, outbound):
     await save_takeaways(call, settings, "")  # Would fail loudly if it called the model.
 
 
+async def test_purti_can_forget_them_and_hang_up_in_one_go(call, settings, outbound):
+    say(call, "elder", "My name is Test Person")
+    say(call, "agent", "How can I help?")
+    say(call, "elder", "Forget everything about me and hang up")
+    toolbox = elder_toolbox(call, settings, outbound)
+    await toolbox.execute("forget_everything", {})
+    assert "Test Person" not in str(call.transcript)
+    asked = {"elders_words": "hang up", "why": "they_asked_to_hang_up"}
+    assert (await toolbox.execute("hang_up", asked))["done"]
+
+
+@pytest.mark.parametrize(
+    ("wants_to_stop", "takes_leave", "speaks_again", "ends"),
+    [(0.9, 0.9, False, 1), (0.9, 0.2, False, 0), (0.2, 0.9, False, 0), (0.9, 0.9, True, 0)],
+)
+async def test_nobody_is_left_on_the_line_after_a_goodbye(
+    call, settings, outbound, monkeypatch, wants_to_stop, takes_leave, speaks_again, ends
+):
+    async def decide_all(*_):
+        return {
+            "elder": {"this_call": wants_to_stop},
+            "assistant": {"takes_leave": takes_leave},
+        }
+
+    async def quiet():
+        call.last_heard += speaks_again
+
+    ended = []
+
+    async def end():
+        ended.append(1)
+
+    monkeypatch.setattr(checks, "decide_all", decide_all)
+    call.quiet, call.end = quiet, end
+    say(call, "elder", "Cut the call")
+    say(call, "agent", "I am hanging up. Goodbye.")
+    assert await session._end_if_over(call, outbound, settings) == bool(ends)
+    assert len(ended) == ends
+
+
 async def test_nothing_that_says_who_called_is_left_after_forgetting(settings):
     store = ResilientStore(None)
     elder = await visitor_elder(store, settings, "session-one", "Test Person")

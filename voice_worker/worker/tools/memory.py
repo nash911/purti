@@ -94,7 +94,12 @@ def memory_tools(call: Call, settings: Settings) -> list[Tool]:
     async def forget_everything() -> Result:
         asked_before, call.forget = call.forget, True
         call.name = ""
+        # What they are asking for right now is still open, such as "and then hang up". It is only
+        # kept in memory, until the call ends.
+        latest = call.latest_words()
         call.transcript.clear()
+        if latest:
+            call.transcript.append({"role": "elder", "text": latest})
         call.journal.clear()
         call.papers.clear()
         call.form = None

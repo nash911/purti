@@ -36,6 +36,7 @@ from .checks import (
     invented_detail,
     invented_news,
     is_meant_for_purti,
+    is_over,
     problem_with_words,
     spoken_language,
     unkept_promise,
@@ -276,7 +277,24 @@ async def _check_news(call: Call, outbound: OutboundCalls, settings: Settings) -
         )
 
 
+async def _end_if_over(call: Call, outbound: OutboundCalls, settings: Settings) -> bool:
+    """Purti sometimes says goodbye without hanging up, and then the elder is left on the line."""
+    heard = call.last_heard
+    if outbound.busy(call) or not call.end:
+        return False
+    if not await is_over(settings, call.latest_words(), call.said_before()):
+        return False
+    if call.quiet:
+        await call.quiet()  # Let the goodbye finish.
+    if call.last_heard != heard or outbound.busy(call):
+        return False
+    await call.end()
+    return True
+
+
 async def _second_thoughts(call: Call, outbound: OutboundCalls, settings: Settings) -> None:
+    if await _end_if_over(call, outbound, settings):
+        return
     if call.elder_id and not call.name and not call.forget and _name_is_due(call):
         await learn_name(call, settings)
     if is_filling_in_a_form(call):
@@ -1152,6 +1170,7 @@ async def _converse(
             await asyncio.wait({language_check}, timeout=_LANGUAGE_CHECK_SECONDS)
 
     call.notify, call.say, call.quiet = notify, say, quiet
+    call.end = worker.stop_when_done
     parts.turn_end.on_words, parts.turn_end.settled = on_words, ready_to_reply
     if isinstance(llm, LiteLLMService):
         for name in toolbox.names:

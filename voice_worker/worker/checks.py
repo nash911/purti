@@ -736,6 +736,47 @@ async def unkept_promise(settings: Settings, journal: list[str]) -> str:
     return ""
 
 
+_IS_IT_OVER = {
+    "elder": {
+        "type": "choice",
+        "instructions": "`elder` is on a phone call with a voice assistant, which can also phone "
+        "shops and offices. What do these words want to end?",
+        "criteria": {
+            "this_call": "This conversation: hang up, cut the call, put the phone down, that is "
+            "all for now, or a goodbye to the assistant. No other place is named",
+            "a_call_to_a_place": "A call to a shop, clinic, office or somebody else",
+            "something_else": "Something other than a call, such as a long answer or a topic",
+            "nothing": "Nothing: a greeting, a question, a request, thanks or okay",
+        },
+    },
+    "assistant": {
+        "type": "choice",
+        "instructions": "What does the voice assistant do at the end of its answer, `assistant`?",
+        "criteria": {
+            "takes_leave": "It says goodbye to the person, or that it hangs up on them now",
+            "ended_another_call": "It says that it ended or is ending a call to a place",
+            "asks": "It asks something, such as whether to wait or what else to do",
+            "goes_on": "It gives an answer, greets, or says what it will do",
+        },
+    },
+}
+_SURELY_OVER = 0.8
+
+
+async def is_over(settings: Settings, elder: str, assistant: str) -> bool:
+    """Whether both have taken leave, so that nobody expects the call to go on."""
+    if not elder.strip():
+        return False
+    state = {"elder": elder, "assistant": assistant}
+    try:
+        async with asyncio.timeout(_SECONDS_FOR_A_LINE):
+            answers = await decide_all(settings, state, _IS_IT_OVER)
+    except Exception as error:
+        logger.warning("Could not tell whether a call is over: %s", type(error).__name__)
+        return False
+    return min(answers["elder"]["this_call"], answers["assistant"]["takes_leave"]) >= _SURELY_OVER
+
+
 def _numbers_in(text: str) -> list[str]:
     # Both scripts have their own digits, and int() reads them all.
     joined = re.sub(r"(?<=\d)[, ](?=\d{2,3})", "", text)

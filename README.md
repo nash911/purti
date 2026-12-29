@@ -75,7 +75,7 @@ Browser and phone calls run through the same pipeline: caller → Saaras → Sar
 - **Before phoning a place:** what will the person who answers ask for? Whatever is not known yet, Purti asks the caller in one go, so that the place does not have to wait.
 - **On the phone with a place:** Purti can only speak through a tool, so code sees every sentence first. It stops a phone number that nobody gave, a price or condition the caller has not accepted, a promise that the caller will come to the phone, and any PIN, OTP, card or Aadhaar number. Sarvam 105B and Sarvam Prism check each sentence side by side, and either can stop it. The live view then shows why, but not the words.
 - **When money is to be sent:** Purti first finds out who it is for and why, because scams arrive as a hurried wish.
-- **After each reply:** did Purti say it is doing something without doing it, or give a time, distance or price that no source contains? Then it is told to act, or to check and correct itself.
+- **After each reply:** did Purti say it is doing something without doing it, or give a time, distance or price that no source contains? Then it is told to act, or to check and correct itself. And if both have said goodbye but the line is still open, code ends the call.
 - **Before looking up a place:** did the caller really name it, or is it a person's name or a guess? Then Purti asks.
 - **Before hanging up on a place:** is a question still open, or did they give a time, date or amount that cannot exist? Then Purti clears it up first, or tells the caller that it is uncertain.
 
