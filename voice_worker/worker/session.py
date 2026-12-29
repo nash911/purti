@@ -36,7 +36,7 @@ from .checks import (
     invented_detail,
     invented_news,
     is_meant_for_purti,
-    is_over,
+    left_undone,
     problem_with_words,
     spoken_language,
     unkept_promise,
@@ -277,23 +277,47 @@ async def _check_news(call: Call, outbound: OutboundCalls, settings: Settings) -
         )
 
 
-async def _end_if_over(call: Call, outbound: OutboundCalls, settings: Settings) -> bool:
-    """Purti sometimes says goodbye without hanging up, and then the elder is left on the line."""
+_NOT_DONE = {
+    "forget": "The elder asked you to forget them, but nothing has been deleted. Use "
+    "forget_everything now, without words. If they also asked to hang up, use hang_up after it.",
+    "hang_up": "The elder asked you to end this call, but you did not. Use hang_up now, without "
+    "words.",
+}
+
+
+async def _do_what_was_asked(call: Call, outbound: OutboundCalls, settings: Settings) -> bool:
+    """Purti sometimes only answers when it should forget the elder or hang up.
+
+    After a goodbye the call would stay open. Returns whether it did something about it.
+    """
     heard = call.last_heard
-    if outbound.busy(call) or not call.end:
+    reminded = ("undone", heard)
+    if not call.end or call.doubted[reminded]:
         return False
-    if not await is_over(settings, call.latest_words(), call.said_before()):
+    undone = await left_undone(settings, call.latest_words(), call.said_before(), call.forget)
+
+    def still_open() -> bool:
+        return call.last_heard == heard and (undone == "forget" or not outbound.busy(call))
+
+    if not undone or not still_open():
         return False
-    if call.quiet:
-        await call.quiet()  # Let the goodbye finish.
-    if call.last_heard != heard or outbound.busy(call):
-        return False
-    await call.end()
+    call.doubted[reminded] += 1
+    if undone == "goodbye":
+        if call.quiet:
+            await call.quiet()  # Let the goodbye finish.
+        if not still_open():
+            return False
+        await call.end()
+    elif call.notify:
+        await call.notify(
+            _NOT_DONE[undone],
+            lambda: still_open() and not (undone == "forget" and call.forget),
+        )
     return True
 
 
 async def _second_thoughts(call: Call, outbound: OutboundCalls, settings: Settings) -> None:
-    if await _end_if_over(call, outbound, settings):
+    if await _do_what_was_asked(call, outbound, settings):
         return
     if call.elder_id and not call.name and not call.forget and _name_is_due(call):
         await learn_name(call, settings)
@@ -351,7 +375,7 @@ def elder_toolbox(call: Call, settings: Settings, outbound: OutboundCalls) -> To
         *phone_call_tools(call, outbound, settings),
         *memory_tools(call, settings),
         emergency_tool(call, settings),
-        hang_up_tool(call, outbound),
+        hang_up_tool(call, settings, outbound),
     ]
     if settings.exa_api_key or settings.search_api_key:
         tools = [web_search_tool(call, settings), schemes_tool(settings), *tools]

@@ -443,44 +443,65 @@ async def test_forgetting_deletes_everything(call, settings, outbound):
     await save_takeaways(call, settings, "")  # Would fail loudly if it called the model.
 
 
-async def test_purti_can_forget_them_and_hang_up_in_one_go(call, settings, outbound):
+def they_want(monkeypatch, **sure):
+    async def decide_all(_settings, _state, questions):
+        return {
+            name: {option: sure.get(option, 0.0) for option in question["criteria"]}
+            for name, question in questions.items()
+        }
+
+    monkeypatch.setattr(checks, "decide_all", decide_all)
+
+
+async def test_purti_forgets_them_before_it_hangs_up(call, settings, outbound, monkeypatch):
+    they_want(monkeypatch, the_person=0.9)
     say(call, "elder", "My name is Test Person")
     say(call, "agent", "How can I help?")
     say(call, "elder", "Forget everything about me and hang up")
     toolbox = elder_toolbox(call, settings, outbound)
+    asked = {"elders_words": "hang up", "why": "they_asked_to_hang_up"}
+    assert "forget_everything" in (await toolbox.execute("hang_up", asked))["error"]
     await toolbox.execute("forget_everything", {})
     assert "Test Person" not in str(call.transcript)
-    asked = {"elders_words": "hang up", "why": "they_asked_to_hang_up"}
     assert (await toolbox.execute("hang_up", asked))["done"]
 
 
 @pytest.mark.parametrize(
-    ("wants_to_stop", "takes_leave", "speaks_again", "ends"),
-    [(0.9, 0.9, False, 1), (0.9, 0.2, False, 0), (0.2, 0.9, False, 0), (0.9, 0.9, True, 0)],
+    ("sure", "forgotten", "speaks_again", "ended", "told"),
+    [
+        ({"this_call": 0.9, "takes_leave": 0.9}, False, False, 1, ""),
+        ({"this_call": 0.9, "takes_leave": 0.9}, False, True, 0, ""),
+        ({"this_call": 0.9}, False, False, 0, ""),
+        ({"this_call": 0.96}, False, False, 0, "hang_up"),
+        ({"takes_leave": 0.9}, False, False, 0, ""),
+        ({"the_person": 0.9, "this_call": 0.9, "takes_leave": 0.9}, False, False, 0, "forget"),
+        ({"the_person": 0.9, "this_call": 0.9, "takes_leave": 0.9}, True, False, 1, ""),
+        ({"the_person": 0.9}, True, False, 0, ""),
+        ({"the_person": 0.9, "this_call": 0.96}, True, False, 0, ""),
+    ],
 )
-async def test_nobody_is_left_on_the_line_after_a_goodbye(
-    call, settings, outbound, monkeypatch, wants_to_stop, takes_leave, speaks_again, ends
+async def test_purti_does_what_it_only_talked_about(
+    call, settings, outbound, monkeypatch, sure, forgotten, speaks_again, ended, told
 ):
-    async def decide_all(*_):
-        return {
-            "elder": {"this_call": wants_to_stop},
-            "assistant": {"takes_leave": takes_leave},
-        }
+    they_want(monkeypatch, **sure)
+    done = []
 
     async def quiet():
         call.last_heard += speaks_again
 
-    ended = []
-
     async def end():
-        ended.append(1)
+        done.append("ended")
 
-    monkeypatch.setattr(checks, "decide_all", decide_all)
-    call.quiet, call.end = quiet, end
-    say(call, "elder", "Cut the call")
-    say(call, "agent", "I am hanging up. Goodbye.")
-    assert await session._end_if_over(call, outbound, settings) == bool(ends)
-    assert len(ended) == ends
+    async def notify(note, still_true):
+        assert still_true()
+        done.append(note)
+
+    call.quiet, call.end, call.notify, call.forget = quiet, end, notify, forgotten
+    say(call, "elder", "Some words")
+    say(call, "agent", "An answer")
+    await session._do_what_was_asked(call, outbound, settings)
+    await session._do_what_was_asked(call, outbound, settings)  # Never told twice.
+    assert done == ["ended"] * ended + ([session._NOT_DONE[told]] if told else [])
 
 
 async def test_nothing_that_says_who_called_is_left_after_forgetting(settings):
@@ -1327,7 +1348,8 @@ async def test_a_wrong_time_is_noticed_but_not_advice(call, settings, monkeypatc
     assert await checks.invented_detail(settings, call) == ""
 
 
-async def test_purti_hangs_up_only_when_asked(call, settings, outbound, errand):
+async def test_purti_hangs_up_only_when_asked(call, settings, outbound, errand, monkeypatch):
+    they_want(monkeypatch)
     toolbox = elder_toolbox(call, settings, outbound)
     say(call, "elder", "Okay bye, cut the call now")
 

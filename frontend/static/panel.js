@@ -101,6 +101,8 @@ function notice({ text, payload, language }) {
 const SHOW = {
   call_started: ({ payload }) => payload.third_party || add("mark", make("span", "", "Call started")),
   call_ended: ({ payload }) => {
+    // Purti may have called their phone from this page, or have been asked to forget them.
+    if (!payload.third_party) document.dispatchEvent(new Event("purti:remembered"));
     if (payload.third_party) setPhone("idle", `The call to ${place} has ended`);
     else add("mark", make("span", "", "Call ended"));
   },

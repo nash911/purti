@@ -84,6 +84,8 @@ def _follow(call: Call, session_id: str) -> None:
     call.session_id = session_id
     if call.other_line:
         call.other_line.session_id = session_id
+    # So that "Forget Me" on the page can also delete what is saved for this phone.
+    call.save(call.store.update("calls", {"id": call.id}, {"session_id": session_id}))
     call.record("system", "system", payload={"phone_linked": True})
     if call.panels is None:
         return

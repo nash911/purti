@@ -39,6 +39,7 @@ from .visitors import (
     calls_of,
     end_browser_calls,
     is_on_the_phone,
+    linked_phones,
     visitor_of,
 )
 
@@ -59,17 +60,18 @@ _TALKING_ELSEWHERE = 4002
 async def visitor(request: Request, response: Response, session_id: str) -> dict[str, str | bool]:
     """What the page needs to know about a browser. Its random session id is the only key."""
     elder_id = visitor_of(request, session_id)
-    name, remembered = await what_is_remembered(request.app.state.store, elder_id, session_id)
-    # The last call may still be saving.
-    talking = any(
-        call.transcript and not call.forget for call in calls_of(request.app.state, elder_id)
-    )
-    response.headers["Cache-Control"] = "no-store"
     state = request.app.state
+    (name, remembered), phones = await asyncio.gather(
+        what_is_remembered(state.store, elder_id, session_id), linked_phones(state, session_id)
+    )
+    # The last call may still be saving.
+    talking = any(call.transcript and not call.forget for call in calls_of(state, elder_id))
+    response.headers["Cache-Control"] = "no-store"
     recorded = state.recordings is not None and state.settings.record_calls
     return {
         "name": name,
-        "remembered": remembered or talking,
+        "remembered": remembered or talking or bool(phones),
+        "phone_linked": bool(phones),
         "recorded": recorded,
         "demo": state.settings.demo,
     }
@@ -77,8 +79,10 @@ async def visitor(request: Request, response: Response, session_id: str) -> dict
 
 @router.delete("/visitors/{session_id}", status_code=204)
 async def forget_visitor(request: Request, session_id: str) -> None:
-    elder_id = visitor_of(request, session_id)
-    for call in calls_of(request.app.state, elder_id):
+    state = request.app.state
+    elders = {visitor_of(request, session_id)}
+    elders |= await linked_phones(state, session_id)
+    for call in [call for elder_id in elders for call in calls_of(state, elder_id)]:
         call.forget = True  # So that a call that is still saving adds nothing afterwards.
         call.name = ""
         call.transcript.clear()
@@ -87,15 +91,19 @@ async def forget_visitor(request: Request, session_id: str) -> None:
         call.form = None
         call.facts.clear()
         call.paper_news = ""
-    store: ResilientStore = request.app.state.store
-    await forget_elder(store, elder_id, session_id)
-    recordings: Recordings | None = request.app.state.recordings
+    # First, because the links to the phones are gone after the rest, and then trying again
+    # would no longer find their recordings.
+    recordings: Recordings | None = state.recordings
     if recordings:
         try:
-            await recordings.delete_all(elder_id)
+            for elder_id in elders:
+                await recordings.delete_all(elder_id)
         except httpx.HTTPError as error:
             logger.warning("Could not delete recordings: %s", type(error).__name__)
             raise HTTPException(503, "Some recordings could not be deleted yet") from None
+    store: ResilientStore = state.store
+    for elder_id in elders:
+        await forget_elder(store, elder_id, session_id)
     await count_forgotten(store, "button")
 
 

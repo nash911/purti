@@ -3,6 +3,7 @@ import io
 import wave
 from uuid import uuid4
 
+import httpx
 import numpy as np
 import pytest
 from fastapi import WebSocketDisconnect
@@ -32,7 +33,7 @@ from worker import checks, memory
 from worker.attention import Attention, CallerVAD, CallerVoice
 from worker.browser_audio import BrowserSerializer
 from worker.language import OPENING, LanguageFollower, VoiceFollower
-from worker.link_codes import PhoneSerializer
+from worker.link_codes import Keypad, LinkCodes, PhoneSerializer
 from worker.main import create_app
 from worker.memory import visitor_elder
 from worker.opening import Openings
@@ -298,6 +299,7 @@ def test_the_page_can_show_and_delete_what_is_remembered(monkeypatch):
     assert client.get(page).json() == {
         "name": "",
         "remembered": False,
+        "phone_linked": False,
         "recorded": False,
         "demo": False,
     }
@@ -310,6 +312,7 @@ def test_the_page_can_show_and_delete_what_is_remembered(monkeypatch):
     assert client.get(page).json() == {
         "name": "Test Person",
         "remembered": True,
+        "phone_linked": False,
         "recorded": False,
         "demo": False,
     }
@@ -320,10 +323,68 @@ def test_the_page_can_show_and_delete_what_is_remembered(monkeypatch):
     assert client.get(page).json() == {
         "name": "",
         "remembered": False,
+        "phone_linked": False,
         "recorded": False,
         "demo": False,
     }
     assert client.get("/visitors/bad!").status_code == 404
+
+
+def test_the_page_also_forgets_phones_that_were_linked_to_it():
+    store, phone, stranger, call_id = ResilientStore(None), str(uuid4()), str(uuid4()), str(uuid4())
+    alone = str(uuid4())
+    client = TestClient(create_app(Settings(), store))
+
+    async def prepare():
+        for elder in (phone, stranger):
+            await store.insert("elders", {"id": elder, "full_name": "Test Person"})
+            await store.insert("memory_notes", {"elder_id": elder, "content": "private"})
+        mine = {"elder_id": phone, "summary": "private"}
+        await store.insert("calls", mine | {"id": call_id, "session_id": call_id})
+        await store.insert("calls", mine | {"id": str(uuid4()), "session_id": "older-call"})
+        # Purti's own call to a place has the session of the call it was made in.
+        other = {"elder_id": stranger, "summary": "private"}
+        await store.insert("calls", other | {"id": alone, "session_id": alone})
+        await store.insert("calls", other | {"id": str(uuid4()), "session_id": alone})
+        call = Call(call_id, call_id, "en-IN", store, elder_id=phone)
+        codes = LinkCodes()
+        keypad = Keypad(call, codes)
+        for key in codes.issue("session-1"):
+            await keypad.press(key)
+        await call.finish_saving()
+
+    async def saved(table, column):
+        return [row.get(column) for row in (await store.fetch(table)).rows]
+
+    asyncio.run(prepare())
+    # Without a code, the id of a call opens nothing.
+    assert client.get(f"/visitors/{alone}").json()["phone_linked"] is False
+    assert client.delete(f"/visitors/{alone}").status_code == 204
+    assert client.get("/visitors/session-1").json()["phone_linked"] is True
+    assert client.delete("/visitors/session-1").status_code == 204
+    assert client.get("/visitors/session-1").json()["remembered"] is False
+    assert asyncio.run(saved("memory_notes", "elder_id")) == [stranger]
+    assert sorted(asyncio.run(saved("elders", "full_name"))) == ["", "Test Person"]
+    assert asyncio.run(saved("calls", "summary")).count("private") == 2
+
+
+def test_the_page_can_try_again_if_recordings_could_not_be_deleted():
+    store, phone, tried = ResilientStore(None), str(uuid4()), []
+    app = create_app(Settings(), store)
+    client = TestClient(app)
+
+    class Recordings:
+        async def delete_all(self, elder_id):
+            tried.append(elder_id)
+            if len(tried) <= 1:
+                raise httpx.ConnectError("no storage")
+
+    app.state.recordings = Recordings()
+    call = {"id": str(uuid4()), "elder_id": phone, "session_id": "session-1", "summary": "x"}
+    asyncio.run(store.insert("calls", call))
+    assert client.delete("/visitors/session-1").status_code == 503
+    assert client.delete("/visitors/session-1").status_code == 204
+    assert phone in tried[1:] and len(set(tried)) == 2
 
 
 def test_missing_key_is_explained():

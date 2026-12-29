@@ -1,5 +1,8 @@
 """Lets Purti end its own call with the elder, who may not manage to press a button."""
 
+from purti_shared.config import Settings
+
+from ..checks import wants_to_be_forgotten
 from ..language import GOODBYE
 from ..outbound import OutboundCalls
 from ..state import Call
@@ -7,15 +10,29 @@ from .registry import Result, Tool
 
 # Labels the model is good at choosing. The code decides which of them end the call.
 _ENDS = ("they_asked_to_hang_up", "they_said_goodbye")
+_TIMES_TO_REFUSE = 2  # The check can be wrong, and the elder must be able to leave.
 _GOES_ON = ("they_only_said_thanks_or_ok", "they_want_another_call_stopped", "my_own_idea")
 
 
-def hang_up_tool(call: Call, outbound: OutboundCalls) -> Tool:
+def hang_up_tool(call: Call, settings: Settings, outbound: OutboundCalls) -> Tool:
     async def hang_up(elders_words: str, why: str) -> Result:
         if why == "they_want_another_call_stopped":
             return {"error": "Not ended. Use stop_phone_call for a call to another place."}
         if why not in _ENDS or not call.elder_said(elders_words, just_now=True):
             return {"error": "Not ended. They have not asked to stop talking, so reply to them."}
+        # Hanging up is the last thing Purti does, so what they asked for must be done by now.
+        forget = ("forget", call.last_heard)
+        if (
+            not call.forget
+            and call.doubted[forget] < _TIMES_TO_REFUSE
+            and await wants_to_be_forgotten(settings, call.latest_words())
+        ):
+            call.doubted[forget] += 1
+            return {
+                "error": "Not ended yet. They asked you to forget them, and nothing has been "
+                "deleted. Use forget_everything first. Then hang up only if they asked for that "
+                "too, or said goodbye."
+            }
         asked = ("hang up", 0.0)
         if outbound.busy(call) and not call.doubted[asked]:
             call.doubted[asked] += 1

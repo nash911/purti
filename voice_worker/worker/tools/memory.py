@@ -112,7 +112,11 @@ def memory_tools(call: Call, settings: Settings) -> list[Tool]:
             await count_forgotten(store, "voice")
         if call.delete_recordings:
             await call.delete_recordings()
-        return {"forgotten": True, "advice": "Confirm it warmly, and stop using what you knew."}
+        return {
+            "forgotten": True,
+            "advice": "Tell them in words that it is deleted, and stop using what you knew. "
+            "Hang up only if they also asked for that.",
+        }
 
     return [
         Tool(

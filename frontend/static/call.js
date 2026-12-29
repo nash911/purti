@@ -10,6 +10,7 @@ const nameInput = document.getElementById("name");
 const recordedNotice = document.getElementById("recorded");
 const demoNotice = document.getElementById("demo");
 const forgetButton = document.getElementById("forget");
+const howToForget = document.getElementById("how-to-forget");
 const callStatus = document.getElementById("call-status");
 const examples = document.getElementById("examples");
 
@@ -118,6 +119,12 @@ function showVisitor() {
   recordedNotice.hidden = !visitor.recorded;
   demoNotice.hidden = !visitor.demo;
   forgetButton.hidden = !visitor.remembered;
+  // Somebody who phones Purti is known by their phone number, and not by this browser.
+  howToForget.textContent = visitor.remembered
+    ? visitor.phone_linked
+      ? "Press “Forget Me”. This includes everything saved for the phone you linked to this page."
+      : "For calls from this page, press “Forget Me”. If you phoned Purti yourself, say “Forget me” in a phone call."
+    : "Nothing is saved for this browser at the moment. If you phoned Purti yourself, say “Forget me” in a phone call.";
   forgetButton.disabled = busy;
 }
 
@@ -134,7 +141,8 @@ async function loadVisitor() {
 }
 
 async function forgetMe() {
-  if (!confirm("Delete everything Purti remembers about you? This cannot be undone.")) return;
+  const phone = visitor.phone_linked ? " This includes all calls from the phone you linked to this page." : "";
+  if (!confirm(`Delete everything Purti remembers about you?${phone} This cannot be undone.`)) return;
   forgetButton.disabled = true;
   try {
     const response = await visitorRequest("", { method: "DELETE" });
@@ -145,7 +153,7 @@ async function forgetMe() {
     showVisitor();
     return;
   }
-  visitor = { ...visitor, name: "", remembered: false };
+  visitor = { ...visitor, name: "", remembered: false, phone_linked: false };
   nameInput.value = "";
   clearPanel();
   callStatus.textContent = "Purti has forgotten you.";
@@ -189,6 +197,7 @@ function endCall(message) {
 button.addEventListener("click", () => (call ? endCall("Call ended.") : startCall()));
 forgetButton.addEventListener("click", forgetMe);
 document.addEventListener("purti:remembered", loadVisitor);
+document.addEventListener("purti:linked", loadVisitor);
 languageSelect.addEventListener("change", showExamples);
 
 function showExamples() {

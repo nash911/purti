@@ -5,7 +5,7 @@ import logging
 from datetime import UTC, datetime
 from typing import Literal
 from unicodedata import category
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel
@@ -94,6 +94,18 @@ async def _unanswered(store: ResilientStore, session_id: str) -> list[Row]:
     """Calls a page asked for that nobody picked up. They have a number, but no elder yet."""
     found = await store.fetch("calls", {"session_id": session_id})
     return [row for row in found.rows if not row.get("elder_id")]
+
+
+async def linked_elders(store: ResilientStore, elder_id: str, session_id: str) -> set[str]:
+    """Who has phoned Purti and typed the code of this page. They are saved by phone number."""
+    try:
+        # A phone call without a code uses its own id here, and that must not open anything.
+        if (await store.fetch("calls", {"id": str(UUID(session_id))}, limit=1)).rows:
+            return set()
+    except ValueError:
+        pass  # Not a call's id.
+    calls = (await store.fetch("calls", {"session_id": session_id})).rows
+    return {row["elder_id"] for row in calls if row.get("elder_id")} - {elder_id}
 
 
 async def what_is_remembered(

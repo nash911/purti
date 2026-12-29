@@ -761,20 +761,68 @@ _IS_IT_OVER = {
     },
 }
 _SURELY_OVER = 0.8
+_PROBABLY_STOPS = 0.7  # Enough if Purti has said goodbye too.
 
 
-async def is_over(settings: Settings, elder: str, assistant: str) -> bool:
-    """Whether both have taken leave, so that nobody expects the call to go on."""
+_ABOUT_FORGETTING = {
+    "type": "choice",
+    "instructions": "`elder` is talking to a voice assistant that remembers people between calls. "
+    "What do these words ask it to forget or delete?",
+    "criteria": {
+        "the_person": "The person themselves: to forget them, or to delete everything it knows or "
+        "has saved about them",
+        "one_thing": "One detail, note, request or topic only, or 'forget it' in the sense of "
+        "never mind",
+        "the_opposite": "Not to forget them, or to remember something",
+        "nothing": "Nothing, or they talk about forgetting something themselves, or ask what is "
+        "remembered",
+    },
+}
+_SURELY_FORGET = 0.8
+_SURELY_WANTS_TO_STOP = 0.93  # Purti did not take it as a goodbye, so only step in if it is plain.
+
+
+async def wants_to_be_forgotten(settings: Settings, elder: str) -> bool:
     if not elder.strip():
         return False
-    state = {"elder": elder, "assistant": assistant}
     try:
         async with asyncio.timeout(_SECONDS_FOR_A_LINE):
-            answers = await decide_all(settings, state, _IS_IT_OVER)
+            answers = await decide_all(settings, {"elder": elder}, {"forget": _ABOUT_FORGETTING})
     except Exception as error:
-        logger.warning("Could not tell whether a call is over: %s", type(error).__name__)
+        logger.warning("Could not tell whether to forget someone: %s", type(error).__name__)
         return False
-    return min(answers["elder"]["this_call"], answers["assistant"]["takes_leave"]) >= _SURELY_OVER
+    return answers["forget"]["the_person"] >= _SURELY_FORGET
+
+
+async def left_undone(
+    settings: Settings, elder: str, assistant: str, forgotten: bool
+) -> Literal["forget", "goodbye", "hang_up", ""]:
+    """What the elder asked for that only a tool can do, as Purti may answer without using it.
+
+    It is "goodbye" if both have taken leave, so that nobody expects the call to go on.
+    """
+    if not elder.strip():
+        return ""
+    # Purti's answer can be a misunderstanding, so it must not colour what the elder meant.
+    of_elder = {"elder": _IS_IT_OVER["elder"], "forget": _ABOUT_FORGETTING}
+    of_purti = {"assistant": _IS_IT_OVER["assistant"]}
+    try:
+        async with asyncio.timeout(_SECONDS_FOR_A_LINE):
+            wish, reply = await asyncio.gather(
+                decide_all(settings, {"elder": elder}, of_elder),
+                decide_all(settings, {"elder": elder, "assistant": assistant}, of_purti),
+            )
+    except Exception as error:
+        logger.warning("Could not tell what is left undone: %s", type(error).__name__)
+        return ""
+    asks_to_forget = wish["forget"]["the_person"] >= _SURELY_FORGET
+    if asks_to_forget and not forgotten:
+        return "forget"
+    stops = wish["elder"]["this_call"]
+    if stops >= _PROBABLY_STOPS and reply["assistant"]["takes_leave"] >= _SURELY_OVER:
+        return "goodbye"
+    # "Forget me" alone sounds like a farewell too, but then they may still want something.
+    return "hang_up" if stops >= _SURELY_WANTS_TO_STOP and not asks_to_forget else ""
 
 
 def _numbers_in(text: str) -> list[str]:
