@@ -6,9 +6,37 @@ Built for the Sarvam Year-End Hackathon 2026, "Stop Procrastinating" track.
 
 Official notices, clinic calls and travel checks get put off because apps and English forms are exhausting. Purti takes a spoken request in Kannada, Hindi, Indian English or a mix of them, then explains the notice, looks up the answer or makes the phone call.
 
-> **Status:** in development. Purti can talk in the browser or by phone, search the web, phone a place for you, explain a notice you read aloud or share on the page, and remember you between calls. It can call you, or you can scan a code to call it. A live view shows what it is doing.
+## Try it
+
+Open **[www.purti.tech](https://www.purti.tech)** on a laptop, ideally with headphones. There is nothing to install and no account to create.
+
+1. **Talk:** choose a language and press **Call the agent**. Try "Will it rain in Mysuru tomorrow?", then carry on in Kannada or Hindi.
+2. **Show it a letter:** press one of the **Try sample** buttons and ask "What does this want from me, and by when?" You can also upload an empty form and ask for help filling it in.
+3. **Have it phone someone:** say "My mixer is broken. Please phone a repair shop." You can follow and hear that call in the live view.
+4. **Use your phone:** scan the QR code, or enter your number under **Call me**. The QR code calls a US number, so international charges apply.
+5. **Start over:** say "forget me", or press **Forget Me**.
+
+**In this demo, every call to a shop, clinic or office goes to the developer, who plays the person there.** This works from 12 noon to midnight, Indian time. Everything else works at any hour. All calls are recorded, so please use made-up details.
 
 ## How it is built
+
+```mermaid
+flowchart LR
+    browser([Browser]) <--> pipeline
+    phone([Phone]) <--> twilio[Twilio] <--> pipeline
+    subgraph worker ["voice-worker: Pipecat"]
+        pipeline["Saaras → Sarvam 105B → Bulbul"]
+        pipeline <--> checks["Checks and form guide<br>Sarvam Prism and 105B"]
+        pipeline <--> tools[Tools]
+    end
+    tools --> web["Web search, maps, weather,<br>trains, cricket, schemes"]
+    tools -- "phone a place<br>(no number given)" --> api["api: FastAPI"]
+    page(["Page: notices, Call me"]) --> api
+    api --> twilio
+    worker <--> db[(Supabase)]
+    api <--> db
+    worker -- live view --> page
+```
 
 | Folder | What it is |
 |---|---|
@@ -25,6 +53,9 @@ Official notices, clinic calls and travel checks get put off because apps and En
 |---|---|
 | Saaras (`saaras:v4`) | Recognising speech live |
 | Sarvam 105B (`sarvam-105b`, through LiteLLM) | Deciding what to say and which tools to use |
+| Sarvam 105B Conversations (`sarvam-105b-conversations`) | Structured answers, and the backup for the main model |
+| Sarvam Prism (`sarvam-prism`) | Quick decisions during a call, such as whether a name is one or a form's box is done |
+| Gemma 4, hosted by Sarvam (`sarvam/gemma4`) | Splitting a paper form into its boxes, and working out amounts |
 | Bulbul (`bulbul:v4-flash`) | Speaking, with one voice in all three languages |
 | Sarvam Translate (`sarvam-translate:v1`) | Translating official notices |
 | Document AI (Parse) | Reading PDFs and photos of notices |
@@ -82,6 +113,14 @@ Browser and phone calls run through the same pipeline: caller → Saaras → Sar
 Both calls share one process, so run a single `voice-worker` instance.
 
 **If the database goes down,** calls carry on. Recent data is read from memory, and writes are queued and replayed once it is back.
+
+## Known limits
+
+- **It is slower than a person.** In nine replies on three simultaneous scripted calls (29 December), it answered 1.6 to 3.0 seconds after the caller stopped speaking, typically 2.1. About one second of that is on purpose, so that it does not cut people off. Answers that need a search take longer, and Purti says that it is checking.
+- **The first reply after a change of language** is often still in the old one.
+- **Forms:** Purti says what to write, but does not fill in the file. Handwriting and unusual layouts can be misread.
+- **Calls to places** are played by the developer, and family alerts are simulated, as described above.
+- **Not yet built:** reading letters from a real email inbox or WhatsApp. Sharing them on the page stands in for that.
 
 ## Run it locally
 

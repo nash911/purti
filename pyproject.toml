@@ -54,6 +54,8 @@ select = ["E", "F", "I", "B", "UP", "ASYNC"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["app", "purti_shared", "worker"]
+# The Supabase CLI makes a folder with the name of the library.
+known-third-party = ["supabase"]
 
 [build-system]
 requires = ["poetry-core>=2.0"]

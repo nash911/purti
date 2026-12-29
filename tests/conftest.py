@@ -1,5 +1,8 @@
 import os
 
+# Otherwise LiteLLM loads the nearest .env by itself, such as when .venv is inside the project.
+os.environ["LITELLM_MODE"] = "PRODUCTION"
+
 # Keep a developer's real .env values out of the tests.
 from purti_shared.config import Settings
 

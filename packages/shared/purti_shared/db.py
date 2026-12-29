@@ -15,7 +15,6 @@ from uuid import uuid4
 
 import httpx
 from postgrest.exceptions import APIError
-
 from supabase import AsyncClient, AsyncClientOptions, acreate_client
 
 from .config import Settings
