@@ -6,6 +6,8 @@ Built for the Sarvam Year-End Hackathon 2026, "Stop Procrastinating" track.
 
 Official notices, clinic calls and travel checks get put off because apps and English forms are exhausting. Purti takes a spoken request in Kannada, Hindi, Indian English or a mix of them, then explains the notice, looks up the answer or makes the phone call.
 
+**[Watch the demo video](https://www.purti.tech/purti-demo.mp4)** (2:45): real calls with the waits cut out.
+
 ## Try it
 
 Open **[www.purti.tech](https://www.purti.tech)** on a laptop, ideally with headphones. There is nothing to install and no account to create.
