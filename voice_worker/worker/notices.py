@@ -1,5 +1,6 @@
 """Explains notices that a visitor shares on the page, which stands in for their email inbox."""
 
+import asyncio
 import base64
 import logging
 from collections.abc import Callable
@@ -9,12 +10,15 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from purti_shared.config import Settings
 from purti_shared.document_ai import UnreadableDocument, kind_of, read_document
 from purti_shared.documents import Explanation, explain_notice
+from purti_shared.forms import Box, read_form
 from purti_shared.models import CallEvent, Language
 from purti_shared.sarvam_speech import synthesize
 from purti_shared.web_text import text_of
 
+from .form_filling import FormGuide
 from .language import language_of
 from .memory import visitor_elder, with_summary
 from .state import Call
@@ -92,7 +96,10 @@ async def _explain(
     try:
         text = await _words_in(state.settings, data, media_type)
         written_in = language_of(text) or "en-IN"
-        found, translation = await explain_notice(state.settings, text, language, written_in)
+        (found, translation), boxes = await asyncio.gather(
+            explain_notice(state.settings, text, language, written_in),
+            read_boxes(state.settings, text),
+        )
         read = True
     except UnreadableDocument as problem:
         raise HTTPException(422, str(problem)) from None
@@ -111,7 +118,8 @@ async def _explain(
     call = next((one for one in calls_shown_to(state, session_id) if one.notify), None)
     if call:
         call.papers.insert(0, with_summary(found.action_required, text))
-        call.paper_news, call.paper_news_given = _news(found), False
+        call.form = FormGuide(boxes) if boxes else None
+        call.paper_news, call.paper_news_given = _news(found, bool(boxes)), False
         call.journal.append(f"[They shared a notice on the page. {found.plain_summary}]")
     if call is None or not call.forget:
         await visitor_elder(state.store, state.settings, session_id)
@@ -149,7 +157,24 @@ _NOT_READ = (
 )
 
 
-def _news(found: Explanation) -> str:
+async def read_boxes(settings: Settings, text: str) -> list[Box]:
+    """Purti can still talk about a form that could not be taken apart."""
+    try:
+        return await read_form(settings, text)
+    except Exception as error:
+        logger.warning("Could not read the boxes of a form: %s", type(error).__name__)
+        return []
+
+
+def _news(found: Explanation, is_form: bool = False) -> str:
+    if is_form:
+        return (
+            "The document that the elder shared on the page has now been read. It is an empty "
+            f"form. What it is: {found.plain_summary} "
+            f"By when: {found.deadline or 'it gives no date'}. "
+            "Tell them in one short sentence what it is, and offer to go through it together, one "
+            "box at a time. Do not list what is in it."
+        )
     return (
         "The document that the elder shared on the page has now been read. All its words are in "
         f"your notes. What it is: {found.plain_summary} What is left to do: "

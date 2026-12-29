@@ -10,7 +10,7 @@ import logging
 import re
 from datetime import datetime
 from difflib import SequenceMatcher
-from typing import Literal
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel
@@ -58,6 +58,31 @@ _WHICH = (
     "words. Reply with exactly one word: {before} or {after}. If only thanks, laughter or sounds "
     "are left, reply {before}."
 )
+_WHY_A_LANGUAGE = {
+    "type": "choice",
+    "instructions": "Someone on the phone with a voice assistant names a language. Why?",
+    "criteria": {
+        "asks_to_change": "They ask the assistant to talk or explain things to them in a "
+        "language, or say which language they know or do not know.",
+        "other_reason": "They say in which language something is written, printed or taught, "
+        "complain about a word in a form or a paper, or ask how a word is said.",
+    },
+}
+_LIKELY_A_WISH = 0.75
+_WHO_SPEAKS_WHAT = {
+    "type": "choice",
+    "instructions": "Speech recognition in India wrote down these words. It may have used the "
+    "letters of another language, so go by how they sound. In which language is the person "
+    "speaking? Go by the verbs, endings and small words. English or shared nouns, and names of "
+    "languages or countries, show nothing.",
+    "criteria": {
+        "Kannada": "Kannada verbs, endings or small words, such as ide, beku, anta, alli, enu, "
+        "aagutte, illa",
+        "Hindi": "Hindi verbs or small words, such as hai, chahiye, mein, kya, nahi, karna",
+        "English": "whole English sentences with words such as is, can, the, want, you",
+    },
+}
+_LIKELY_THE_LANGUAGE = 0.25  # Real changes are above this, and mistaken ones far below.
 # Said in every language, so they do not show which one it is.
 _IN_EVERY_LANGUAGE = (
     "ok okay thank thanks you very much so yes no all right alright bye hello hi oh ho ha haan "
@@ -572,7 +597,11 @@ async def spoken_language(settings: Settings, text: str, heard_as: Language) -> 
     about = _HEARD_AS.format(language=LANGUAGE_NAMES[heard_as])
     if may_ask_for_a_language(text):
         wish = await _ask_for_a_line(settings, f"{about} {_WISH}", text)
-        if language := languages.get(wish.strip(" .")):
+        language = languages.get(wish.strip(" ."))
+        if language and (
+            language == heard_as
+            or await _is_likely(settings, text, _WHY_A_LANGUAGE, "asks_to_change", _LIKELY_A_WISH)
+        ):
             return language
     # A few words such as "OK, thank you" do not show which language someone is using.
     telling = without_words(text, _IN_EVERY_LANGUAGE)
@@ -589,7 +618,23 @@ async def spoken_language(settings: Settings, text: str, heard_as: Language) -> 
     # A wrong change also changes what is heard next, so it is hard to get out of. Be sure.
     names = {"before": LANGUAGE_NAMES[heard_as], "after": LANGUAGE_NAMES[language]}
     sure = await _ask_for_a_line(settings, f"{about} {_WHICH.format(**names)}", text)
-    return language if sure.strip(" .") == names["after"] else None
+    if sure.strip(" .") != names["after"]:
+        return None
+    sounds_like_it = await _is_likely(
+        settings, text, _WHO_SPEAKS_WHAT, names["after"], _LIKELY_THE_LANGUAGE
+    )
+    return language if sounds_like_it else None
+
+
+async def _is_likely(
+    settings: Settings, words: str, question: dict[str, Any], answer: str, enough: float
+) -> bool:
+    try:
+        async with asyncio.timeout(_SECONDS_FOR_A_LINE):
+            return (await decide(settings, {"words": words}, question))[answer] >= enough
+    except Exception as error:
+        logger.warning("A quick check did not work: %s", type(error).__name__)
+        return True  # The checks before this one have already agreed.
 
 
 async def _ask_for_a_line(settings: Settings, prompt: str, text: str) -> str:

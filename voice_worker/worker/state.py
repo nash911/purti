@@ -14,6 +14,7 @@ from purti_shared.db import ResilientStore
 from purti_shared.events import record_event
 from purti_shared.models import CallEvent, EventType, Language, Speaker
 
+from .form_filling import FormGuide
 from .panel import Panels
 
 # When both people are in one room, each phone picks up what Purti says on the other.
@@ -57,6 +58,7 @@ class Call:
     known: str = ""  # What Purti remembered about them when the call began.
     # All the words of the notices they shared, the latest first.
     papers: list[str] = field(default_factory=list)
+    form: FormGuide | None = None  # The latest of them, if it is a form to fill in.
     papers_arriving: int = 0  # Shared on the page, and still being read.
     paper_news: str = ""  # About a notice that Purti has not told them about yet.
     paper_news_given: bool = False  # Whether the reply under way was asked to tell them.
@@ -179,6 +181,11 @@ class Call:
             elif lines:
                 break
         return " ".join(lines)
+
+    def said_before(self) -> str:
+        """What Purti said last."""
+        said = (line["text"] for line in reversed(self.transcript) if line["role"] == "agent")
+        return next(said, "")
 
     def elder_said(self, quote: str, *, just_now: bool = False) -> bool:
         """Whether the elder really used these words. The spelling and script may differ."""

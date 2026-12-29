@@ -29,6 +29,7 @@ from purti_shared.llm import chat
 from purti_shared.models import EventType, Language, Speaker
 
 from .agent import LiteLLMService
+from .amounts import rates_of_today
 from .attention import FAINT
 from .checks import (
     check_call,
@@ -39,6 +40,7 @@ from .checks import (
     spoken_language,
     unkept_promise,
 )
+from .form_filling import FormGuide, about_the_form, follow
 from .language import (
     ARE_YOU_THERE,
     ASK_THEIR_NAME,
@@ -59,6 +61,7 @@ from .memory import (
     save_takeaways,
     write_greeting,
 )
+from .notices import read_boxes
 from .outbound import Errand, OutboundCall, OutboundCalls
 from .panel import Relay
 from .pipeline import AudioFormat, CallPipeline, Pauses, build_pipeline
@@ -105,6 +108,7 @@ _TIMES_TO_ASK_IF_THERE = 2
 # People answering a business call reply faster than an elder who is thinking.
 _THIRD_PARTY_PAUSES = Pauses(finished=0.6, unfinished=1.5)
 _NAME_CHECK_SECONDS = 1.5  # Only for the turn in which they give their name.
+_FORM_CHECK_SECONDS = 2  # Only while they fill in a form. Without it, amounts can be wrong.
 _LANGUAGE_CHECK_SECONDS = 0.5  # Longer than the pause itself. If it is slow, do not wait.
 # After this many answers, an errand should be wrapping up.
 _MANY_ANSWERS = 8
@@ -154,6 +158,8 @@ async def run_elder_call(
         write_greeting(settings, "" if ask_name else known, call.language)
     )
 
+    # Someone may call again to go on with a form that they shared before.
+    form = asyncio.create_task(_look_for_a_form(call, settings))
     clock: asyncio.Task | None = None
 
     async def greet(parts: CallPipeline) -> None:
@@ -187,11 +193,22 @@ async def run_elder_call(
         )
     finally:
         greeting.cancel()
+        form.cancel()
         if clock:
             clock.cancel()
         outbound.end_all_for(call)
         call.over = True
     await save_takeaways(call, settings, known)
+
+
+async def _look_for_a_form(call: Call, settings: Settings) -> None:
+    if not call.papers:
+        return
+    paper = call.papers[0]
+    boxes = await read_boxes(settings, paper)
+    if boxes and call.papers and call.papers[0] is paper:
+        call.form = FormGuide(boxes)
+        await rates_of_today()
 
 
 async def _keep_promises(call: Call, outbound: OutboundCalls, settings: Settings) -> None:
@@ -261,6 +278,8 @@ async def _check_news(call: Call, outbound: OutboundCalls, settings: Settings) -
 async def _second_thoughts(call: Call, outbound: OutboundCalls, settings: Settings) -> None:
     if call.elder_id and not call.name and not call.forget and _name_is_due(call):
         await learn_name(call, settings)
+    if is_filling_in_a_form(call):
+        return  # What to write is on the form and in their own words, not in any tool.
     # One after the other, so that Purti is never given two corrections at once.
     await _keep_promises(call, outbound, settings)
     await _check_news(call, outbound, settings)
@@ -344,10 +363,14 @@ def elder_prompt(known: str, toolbox: Toolbox, demo: bool = False) -> str:
     return "\n\n".join(parts)
 
 
+def is_filling_in_a_form(call: Call) -> bool:
+    return call.form is not None and call.form.helping and call.form.talking_of_it
+
+
 def papers_of(call: Call) -> str:
     """Every word of what they shared, because their questions are about the small print."""
-    if not call.papers:
-        return ""
+    if not call.papers or is_filling_in_a_form(call):
+        return ""  # With all of a form to look at, the model runs ahead to other boxes.
     papers = "\n\n".join(
         f"## Document {number}\n{text[:MAX_DOCUMENT_CHARS]}"
         for number, text in enumerate(call.papers[:_PAPERS_AT_HAND], start=1)
@@ -369,9 +392,14 @@ def _about_papers(call: Call) -> str:
             "takes a few seconds. If they mention it, say that it has come, and that you will tell "
             "them what it says in a moment. They never need to read it aloud. "
         )
+    if is_filling_in_a_form(call):
+        call.paper_news_given = True  # They want to start, so do not introduce the form first.
+        return about_the_form(call.form)
     if call.paper_news:
         call.paper_news_given = True
         return f"{call.paper_news} Do so in this reply, unless they need something more urgent. "
+    if call.papers and call.form:
+        return about_the_form(call.form)
     if call.papers:
         return (
             "You have every word of the documents they shared, in your notes. Look there first for "
@@ -462,8 +490,8 @@ def reminder(call: Call, outbound: OutboundCalls | None = None, can_search: bool
         "repeat it. If they say that they have called for help or are fine, or talk about "
         "something else, go along with that. Record only something new. "
         if call.danger_flagged
-        else "If they may be in danger, unwell, or being cheated, use flag_emergency before you "
-        "answer, once. "
+        else "If they may be in danger, seriously unwell, or being cheated, use flag_emergency "
+        "before you answer, once. A usual ache needs only kind words. "
     )
     repeated = call.said_again()
     new_words = (
@@ -496,6 +524,14 @@ def reminder(call: Call, outbound: OutboundCalls | None = None, can_search: bool
         if now_there.hour < _STILL_UP_UNTIL
         else ""
     )
+    if is_filling_in_a_form(call):
+        # Everything else only distracts from the box they are at.
+        return (
+            f"In India it is now {now_there:%A, %d %B %Y}. {_about_papers(call)}{now}{ending}"
+            f"{danger}Go only by what they say is happening to them: a question about the "
+            f"form is no danger. {reply} Use one or two short, simple sentences, and leave out "
+            f"what they did not ask.{new_words}"
+        )
     return (
         f"In India it is now {now_there:%I:%M %p} on {now_there:%A, %d %B}, and tomorrow is "
         f"{now_there + timedelta(days=1):%A, %d %B}. {last_night}{tasks}{phone_call} "
@@ -980,6 +1016,9 @@ async def _converse(
     said_one_moment = False
     language_check: asyncio.Task[None] | None = None
     name_check: asyncio.Task[None] | None = None
+    form_check: asyncio.Task[None] | None = None
+    # Where they were in the form when Purti last spoke, since words can still be added.
+    place: tuple[int, FormGuide] | None = None
     # From when the other person starts speaking until Purti has started to reply.
     their_turn = False
 
@@ -1049,11 +1088,16 @@ async def _converse(
             await worker.queue_frame(TTSSpeakFrame(phrases[call.language]))
 
     def on_words(text: str) -> None:
-        nonlocal language_check, name_check
+        nonlocal language_check, name_check, form_check
         call.hearing = text
         if name_check:
             name_check.cancel()
             name_check = None
+        if form_check:
+            form_check.cancel()
+            form_check = None
+        if roles is ELDER and call.form:
+            form_check = asyncio.create_task(follow_form(call.form))
         gives_name = roles is ELDER and call.elder_id and not call.name and not call.forget
         if gives_name and (_name_is_due(call) or call.gave_no_name):
             name_check = asyncio.create_task(check_name(text))
@@ -1071,6 +1115,20 @@ async def _converse(
             await parts.language.follow(language)
             await parts.turn_end.prepare_again()
 
+    async def follow_form(form: FormGuide) -> None:
+        nonlocal place
+        replies = sum(line["role"] == "agent" for line in call.transcript)
+        if place is None or place[0] != replies or place[1].boxes is not form.boxes:
+            place = replies, form
+        try:
+            there = await follow(settings, place[1], call.said_before(), call.latest_words())
+        except Exception as error:
+            logger.warning("Could not follow a form: %s", type(error).__name__)
+            return
+        if call.form and call.form.boxes is form.boxes and there != call.form:
+            call.form = there
+            await parts.turn_end.prepare_again()
+
     async def check_name(text: str) -> None:
         if await keep_out_what_is_no_name(call, settings, text):
             await parts.turn_end.prepare_again()
@@ -1078,6 +1136,8 @@ async def _converse(
     async def ready_to_reply() -> None:
         if name_check:
             await asyncio.wait({name_check}, timeout=_NAME_CHECK_SECONDS)
+        if form_check:
+            await asyncio.wait({form_check}, timeout=_FORM_CHECK_SECONDS)
         if language_check:
             await asyncio.wait({language_check}, timeout=_LANGUAGE_CHECK_SECONDS)
 
@@ -1171,7 +1231,7 @@ async def _converse(
         await runner.run()
         status = "completed"
     finally:
-        for check in (language_check, name_check):
+        for check in (language_check, name_check, form_check):
             if check:
                 check.cancel()
         call.notify = call.say = call.quiet = None

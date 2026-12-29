@@ -53,6 +53,8 @@ Browser and phone calls run through the same pipeline: caller → Saaras → Sar
 
 **Notices can be shared on the page,** as a file, a link or one of three made-up samples. This stands in for the email inbox that the real product would connect to. Purti says what the notice asks for, by when, and what happens otherwise. During a call it brings up the notice by itself and answers questions about it from its full text, tells filled-in boxes from empty ones, and knows when one is still being read. Links can only lead to public addresses, never into our own network (`voice_worker/worker/web_pages.py`).
 
+**Purti helps to fill in a paper form, one box at a time.** The form is first split into its boxes (`packages/shared/purti_shared/forms.py`). During the call, code keeps the place and Sarvam Prism decides when a box is done or another one is asked about (`voice_worker/worker/form_filling.py`), so Purti only ever sees the box they are at. It asks instead of assuming, for example about their nationality or why they travel. If they give an amount in rupees and the form counts in another currency, code converts it at the [rate of the day](https://github.com/fawazahmed0/exchange-api) and finds the right tick box (`voice_worker/worker/amounts.py`).
+
 **The live view** (`voice_worker/worker/panel.py`) shows each visitor their own conversation, what Purti looks up, and both sides of its phone calls, which they can also hear.
 
 **Three ways to talk:** the button on the page, "Call me", or a QR code that opens the phone's calling app. Someone who calls from the QR code can key in a code from the page to see that call there too (`voice_worker/worker/link_codes.py`).

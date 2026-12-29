@@ -228,6 +228,7 @@ temp/
 docs/
 CLAUDE.md
 db/config.toml
+forms/
 
 # Supabase CLI cache
 supabase/.temp/

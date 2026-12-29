@@ -26,7 +26,7 @@ async def chat(settings: Settings, messages: list[dict[str, Any]], **options: An
 
 
 async def chat_json[T: BaseModel](
-    settings: Settings, messages: list[dict[str, Any]], model: type[T]
+    settings: Settings, messages: list[dict[str, Any]], model: type[T], **options: Any
 ) -> T:
     """Return a reply in the shape of a Pydantic model."""
     schema = model.model_json_schema()
@@ -42,11 +42,11 @@ async def chat_json[T: BaseModel](
         }
     )
     try:
-        reply = await chat(settings, messages, response_format=response_format)
+        reply = await chat(settings, messages, response_format=response_format, **options)
         return model.model_validate_json(reply)
     except ValidationError:
         logger.warning("Reply did not match %s, asking again", model.__name__)
-    reply = await chat(settings, messages, response_format=response_format)
+    reply = await chat(settings, messages, response_format=response_format, **options)
     return model.model_validate_json(reply)
 
 

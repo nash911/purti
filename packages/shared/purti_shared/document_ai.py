@@ -14,10 +14,11 @@ from .web_text import text_of
 _URL = "https://api.sarvam.ai/doc-ai/v1/job"
 _SECONDS = 60
 _POLL_SECONDS = 1
-_AS_PRINTED = (
+AS_PRINTED = (
     "[Some pages again, laid out as printed, because words were missed above. A value stands "
     "below or beside its label. Ticks are only shown above.]"
 )
+PAGE_BREAK = "\f"
 _READ = ("completed", "partially_completed")
 _FINISHED = (*_READ, "failed", "rejected")
 
@@ -70,14 +71,16 @@ async def read_document(settings: Settings, data: bytes) -> str:
         if status not in _READ:
             raise UnreadableDocument("This file could not be read. Please try a clearer copy.")
         found = (await client.get(f"{job}/results")).raise_for_status().json()
-    blocks = [
-        block["text"]
+    pages = [
+        "\n".join(
+            block["text"]
+            for block in sorted(page.get("blocks") or [], key=lambda one: one["reading_order"])
+            if block.get("text") and not _is_print_mark(block)
+        )
         for document in found["documents"]
         for page in document.get("pages") or []
-        for block in sorted(page.get("blocks") or [], key=lambda one: one["reading_order"])
-        if block.get("text") and not _is_print_mark(block)
     ]
-    text = text_of("\n".join(blocks))
+    text = PAGE_BREAK.join(text_of(page) for page in pages)
     if ending == "pdf" and (missed := await asyncio.to_thread(missed_by, text, data)):
-        text += f"\n\n{_AS_PRINTED}\n{missed}"
+        text += f"\n\n{AS_PRINTED}\n{missed}"
     return text

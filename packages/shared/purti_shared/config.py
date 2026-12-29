@@ -42,6 +42,8 @@ class Settings(BaseSettings):
     # Fills in structured answers far more reliably than sarvam-105b (10 of 10 against 9 of 10
     # with a JSON schema), and three times as fast.
     litellm_structured_model: str = "sarvam/sarvam-105b-conversations"
+    # Takes empty forms apart. The models above left out or invented boxes.
+    litellm_form_model: str = "sarvam/gemma4"
     # Used only while nobody is waiting for an answer, to plan the next step after news such as a
     # finished phone call. Replies to people never use it: it makes them start seconds later.
     litellm_reasoning_effort: Literal["low", "medium", "high"] | None = None

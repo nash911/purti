@@ -23,12 +23,15 @@ First see how far it has come. A form may be blank, partly filled in or complete
 only confirm something. In a form, a value after a label, or a ticked box, was already filled in. \
 Never tell them to do what is already done: say that it is filled in, whom and what it is for, and \
 what is still missing, such as a signature or an empty field that applies to them. Parts for \
-office use are not theirs to fill in. If nothing is left to do, say so.
+office use are not theirs to fill in. A rule or exception that is only for some \
+people, such as "family members of citizens shall not fill in 21", says nothing about everyone \
+else: leave it out, or say for whom it is. Never list box numbers. If nothing is left to do, say so.
 
 Use the everyday spoken form of {language}, with the common English words that people really use, \
 in English letters.
 
-- plain_summary: what the notice is about, in one or two short sentences
+- plain_summary: what the notice is about, in one or two short sentences. Use its printed title, \
+and name a country, office or company only if it is written out in full
 - action_required: what the reader still has to do, in one or two short sentences, speaking to \
 them as "you"
 - deadline: only the date by when, written in {language}, or null if the notice gives no date

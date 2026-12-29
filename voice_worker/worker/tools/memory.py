@@ -97,6 +97,7 @@ def memory_tools(call: Call, settings: Settings) -> list[Tool]:
         call.transcript.clear()
         call.journal.clear()
         call.papers.clear()
+        call.form = None
         call.facts.clear()
         call.paper_news = ""
         call.tasks = ""

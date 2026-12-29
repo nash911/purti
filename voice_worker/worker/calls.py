@@ -84,6 +84,7 @@ async def forget_visitor(request: Request, session_id: str) -> None:
         call.transcript.clear()
         call.journal.clear()
         call.papers.clear()
+        call.form = None
         call.facts.clear()
         call.paper_news = ""
     store: ResilientStore = request.app.state.store

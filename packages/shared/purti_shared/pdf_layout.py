@@ -16,7 +16,7 @@ _MOST_MISSING = 0.3  # With more than this, the text inside is probably not what
 
 
 def missed_by(text: str, pdf: bytes) -> str:
-    """The pages that have words which `text` lacks, laid out as printed. Often empty."""
+    """The pages that have words which `text` lacks, with their numbers, laid out as printed."""
     # Only the voice worker has this package, and only it reads documents.
     from pypdf import PdfReader
 
@@ -31,13 +31,14 @@ def missed_by(text: str, pdf: bytes) -> str:
     have = _letters(text)
     printed = missing = 0
     incomplete = []
-    for page in pages:
+    for number, page in enumerate(pages, start=1):
         pieces = [_letters(piece) for piece in re.split(r"\s{2,}|\n", page)]
         pieces = [piece for piece in pieces if len(piece) >= _SHORTEST]
         gone = [piece for piece in pieces if piece not in have]
         printed, missing = printed + len(pieces), missing + len(gone)
         if gone:
-            incomplete.append(re.sub(r"\n\s*\n+", "\n", re.sub(r" {4,}", "    ", page)).strip())
+            words = re.sub(r"\n\s*\n+", "\n", re.sub(r" {4,}", "    ", page)).strip()
+            incomplete.append(f"[Page {number}]\n{words}")
     if not incomplete or missing > _MOST_MISSING * printed:
         return ""
     return "\n\n".join(incomplete)
