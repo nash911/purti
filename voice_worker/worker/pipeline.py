@@ -2,6 +2,7 @@
 
 import time
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -60,8 +61,9 @@ class AudioFormat:
 
 
 BROWSER_AUDIO = AudioFormat(input_rate=16000, output_rate=24000)
-# Twilio Media Streams are 8 kHz both ways.
-PHONE_AUDIO = AudioFormat(input_rate=8000, output_rate=8000)
+# Phone lines carry 8 kHz both ways. Purti's voice is only reduced to that on its way to Twilio, so
+# that recordings and the page keep it clear.
+PHONE_AUDIO = AudioFormat(input_rate=8000, output_rate=24000)
 
 
 @dataclass(frozen=True)
@@ -87,7 +89,6 @@ def build_stt(
 
 
 def build_tts(settings: Settings, audio: AudioFormat, language: Language) -> SarvamTTSService:
-    # Without an explicit rate Bulbul speaks at 24 kHz, which phone calls would distort.
     return SarvamTTSService(
         api_key=_sarvam_key(settings),
         sample_rate=audio.output_rate,
@@ -176,7 +177,7 @@ def build_pipeline(
     language: Language,
     tools: ToolsSchema | None = None,
     pauses: Pauses | None = None,
-    recorder: FrameProcessor | None = None,
+    listeners: Sequence[FrameProcessor] = (),
     in_a_home: bool = False,
 ) -> CallPipeline:
     """Assemble one call's pipeline.
@@ -221,7 +222,7 @@ def build_pipeline(
             SilenceTrimmer(),
             speaking,
             transport.output(),
-            *([recorder] if recorder else []),
+            *listeners,
             aggregators.assistant(),
         ]
     )

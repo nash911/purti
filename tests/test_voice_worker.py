@@ -29,10 +29,10 @@ from pipecat.transports.base_transport import BaseTransport
 
 from purti_shared.config import Settings
 from purti_shared.db import ResilientStore
-from worker import checks, memory
+from worker import calls, checks, memory
 from worker.attention import Attention, CallerVAD, CallerVoice
 from worker.browser_audio import BrowserSerializer
-from worker.language import OPENING, LanguageFollower, VoiceFollower
+from worker.language import OPENING, OPENING_TO_PLACES, LanguageFollower, VoiceFollower
 from worker.link_codes import Keypad, LinkCodes, PhoneSerializer
 from worker.main import create_app
 from worker.memory import visitor_elder
@@ -79,7 +79,7 @@ def test_speech_recognition_is_quick_and_knows_the_language(settings):
     assert stt._settings.silence_duration_ms == 300
 
 
-@pytest.mark.parametrize(("audio", "rate"), [(PHONE_AUDIO, 8000), (BROWSER_AUDIO, 24000)])
+@pytest.mark.parametrize(("audio", "rate"), [(PHONE_AUDIO, 24000), (BROWSER_AUDIO, 24000)])
 def test_speech_rate_matches_the_channel(settings, audio, rate):
     assert build_tts(settings, audio, "kn-IN")._init_sample_rate == rate
 
@@ -197,7 +197,7 @@ async def test_whole_pipeline_assembles(settings):
         settings, FakeTransport(), IdentityFilter(), audio=PHONE_AUDIO, language="kn-IN"
     )
     assert parts.worker.params.audio_in_sample_rate == 8000
-    assert parts.worker.params.audio_out_sample_rate == 8000
+    assert parts.worker.params.audio_out_sample_rate == 24000
 
 
 async def test_malformed_browser_audio_is_ignored():
@@ -398,7 +398,7 @@ class Storage:
 
     async def save(self, path, audio):
         with wave.open(io.BytesIO(audio)) as wav:
-            assert (wav.getnchannels(), wav.getframerate()) == (2, 16000)
+            assert (wav.getnchannels(), wav.getframerate()) == (2, 24000)
             samples = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")
         self.saved[path] = samples.reshape(-1, 2)
         self._call.forget = len(self.saved) == self._last
@@ -425,8 +425,32 @@ async def test_late_audio_leaves_no_gaps_in_a_recording():
     await run_test(Recorder(call, storage), frames_to_send=frames)
     await call.finish_saving()
     caller, purti = storage.saved["e/c-01.wav"].T
-    assert np.all(caller[: 16 * 600] == 500)
-    assert 16 * 450 < np.argmax(purti) < 16 * 700  # Where it was played.
+    # The first moments go missing in the change of sample rate.
+    assert np.all(np.abs(caller[24 * 10 : 24 * 550] - 500) <= 1)
+    assert 24 * 450 < np.argmax(purti) < 24 * 700  # Where it was played.
+
+
+async def test_a_call_to_a_place_is_not_kept_if_the_elder_wants_to_be_forgotten():
+    elder = Call("c", "s", "en-IN", ResilientStore(None), "e")
+    line = Call("p", "s", "en-IN", ResilientStore(None), "e", other_line=elder)
+    for forgotten in (False, True):
+        elder.forget, storage = forgotten, Storage(line)
+        frames = [sound(InputAudioRawFrame, 100, 500)]
+        await run_test(Recorder(line, storage), frames_to_send=frames)
+        await line.finish_saving()
+        assert list(storage.saved) == ([] if forgotten else ["e/p-01.wav"])
+
+
+@pytest.mark.parametrize(
+    ("elder", "record", "recorded"), [("e", True, True), (None, True, False), ("e", False, False)]
+)
+async def test_phone_calls_are_recorded_too(elder, record, recorded):
+    app = create_app(Settings(record_calls=record), ResilientStore(None))
+    app.state.recordings = Storage(None)
+    call = Call("c", "s", "en-IN", app.state.store, elder)
+    recorder = await calls._recorder(app.state, call, PHONE_AUDIO, bytes(1600), 0.0)
+    assert bool(recorder) == recorded
+    assert bool(call.delete_recordings) == bool(elder)  # Also earlier ones, if it is off now.
 
 
 async def test_recordings_are_saved_in_parts_and_never_after_forgetting(monkeypatch):
@@ -467,7 +491,7 @@ def test_purti_speaks_before_anything_else_is_ready(ready_voice, monkeypatch):
     monkeypatch.setattr("worker.calls.visitor_elder", slow)
     app = create_app(Settings(), ResilientStore(None))
     with TestClient(app) as client:
-        while len(app.state.openings._audio) < 12:
+        while len(app.state.openings._audio) < len(OPENING) + len(OPENING_TO_PLACES):
             pass
         with client.websocket_connect("/ws/voice/session-1", headers=ORIGIN) as page:
             page.send_json({"name": ""})
@@ -491,7 +515,7 @@ async def test_first_words_reach_a_phone_and_fall_back_when_missing(ready_voice)
     await openings.prepare()
     sound = await openings.say(call, line, serializer, PHONE_AUDIO, OPENING)
     assert call.opening == OPENING["hi-IN"]
-    assert 1.0 < len(sound) / 2 / 8000 < 1.2  # Without the silence around it.
+    assert 1.0 < len(sound) / 2 / 24000 < 1.2  # Without the silence around it.
     assert '"media"' in sent[0]
 
 

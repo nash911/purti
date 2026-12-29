@@ -1,7 +1,7 @@
 // The live view: everything that happens for this visitor, and the sound of Purti's phone calls.
 import { sessionId, voiceUrl } from "/session.js";
 
-const PHONE_RATE = 8000;
+const PHONE_RATES = [8000, 24000]; // The place, which is on a phone line, and Purti.
 const PHONE_VOLUME = 0.5; // Purti may talk to the visitor at the same time, and is louder.
 
 const events = document.getElementById("events");
@@ -156,7 +156,7 @@ function hear(data) {
   const side = new Uint8Array(data)[0];
   const samples = new Int16Array(data, 2);
   if (!samples.length) return;
-  const buffer = audio.createBuffer(1, samples.length, PHONE_RATE);
+  const buffer = audio.createBuffer(1, samples.length, PHONE_RATES[side]);
   buffer.copyToChannel(Float32Array.from(samples, (sample) => sample / 0x8000), 0);
   const source = audio.createBufferSource();
   source.buffer = buffer;

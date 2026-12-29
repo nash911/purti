@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -191,7 +191,7 @@ async def run_elder_call(
             ELDER,
             greet,
             after_reply=lambda: _second_thoughts(call, outbound, settings),
-            recorder=recorder,
+            listeners=[recorder] if recorder else [],
         )
     finally:
         greeting.cancel()
@@ -603,6 +603,7 @@ async def run_outbound_call(
     audio: AudioFormat,
     settings: Settings,
     llm: FrameProcessor | None = None,
+    recorder: FrameProcessor | None = None,
 ) -> None:
     """Talk to the place Purti has phoned, and report back what they said."""
     parent, errand = outbound.parent, outbound.errand
@@ -619,6 +620,10 @@ async def run_outbound_call(
             lambda: outbound_reminder(call, outbound.on_hold, outbound.unwanted),
             always_use_a_tool=True,
         )
+
+    listeners = [recorder] if recorder else []
+    if parent.panels:
+        listeners.append(Relay(parent.panels, call))
 
     async def speak_first(parts: CallPipeline) -> None:
         watchers.append(asyncio.create_task(_hang_up_when_asked(outbound, parts)))
@@ -647,7 +652,7 @@ async def run_outbound_call(
             THIRD_PARTY,
             speak_first,
             pauses=_THIRD_PARTY_PAUSES,
-            recorder=Relay(parent.panels, call) if parent.panels else None,
+            listeners=listeners,
         )
     finally:
         for watcher in watchers:
@@ -1030,7 +1035,7 @@ async def _converse(
     start: Starter,
     pauses: Pauses | None = None,
     after_reply: Callable[[], Coroutine[Any, Any, None]] | None = None,
-    recorder: FrameProcessor | None = None,
+    listeners: Sequence[FrameProcessor] = (),
 ) -> None:
     parts = build_pipeline(
         settings,
@@ -1040,7 +1045,7 @@ async def _converse(
         language=call.language,
         tools=toolbox.schema,
         pauses=pauses,
-        recorder=recorder,
+        listeners=listeners,
         in_a_home=roles is ELDER,
     )
     worker = parts.worker

@@ -18,6 +18,7 @@ from pipecat.transports.websocket.fastapi import (
     FastAPIWebsocketParams,
     FastAPIWebsocketTransport,
 )
+from starlette.datastructures import State
 
 from purti_shared.config import Settings
 from purti_shared.db import ResilientStore
@@ -30,7 +31,7 @@ from .link_codes import Keypad, PhoneSerializer
 from .memory import count_forgotten, forget_elder, visitor_elder, what_is_remembered
 from .opening import Openings
 from .outbound import OutboundCalls
-from .pipeline import BROWSER_AUDIO, PHONE_AUDIO
+from .pipeline import BROWSER_AUDIO, PHONE_AUDIO, AudioFormat
 from .recordings import Recorder, Recordings
 from .session import run_elder_call, run_outbound_call
 from .state import Call
@@ -172,12 +173,7 @@ async def browser_call(websocket: WebSocket, session_id: str, language: str = "k
             )
         )
         transport = _transport(websocket, serializer, settings)
-        recorder = None
-        if recordings := state.recordings:
-            call.delete_recordings = partial(recordings.delete_all, call.elder_id)
-            if settings.record_calls:
-                recorder = Recorder(call, recordings)
-                await recorder.begin(opening, BROWSER_AUDIO.output_rate, opened)
+        recorder = await _recorder(state, call, BROWSER_AUDIO, opening, opened)
         state.elder_calls[call.id] = call
         await end_browser_calls(state, call)
         try:
@@ -186,6 +182,21 @@ async def browser_call(websocket: WebSocket, session_id: str, language: str = "k
             )
         finally:
             del state.elder_calls[call.id]
+
+
+async def _recorder(
+    state: State, call: Call, audio: AudioFormat, opening: bytes, opened: float
+) -> Recorder | None:
+    """Recordings are kept per elder, so that they can be deleted when one asks for that."""
+    recordings: Recordings | None = state.recordings
+    if recordings is None or not call.elder_id:  # They hide their number.
+        return None
+    call.delete_recordings = partial(recordings.delete_all, call.elder_id)
+    if not state.settings.record_calls:
+        return None
+    recorder = Recorder(call, recordings)
+    await recorder.begin(opening, audio.output_rate, opened)
+    return recorder
 
 
 async def _typed_name(websocket: WebSocket) -> str:
@@ -235,9 +246,15 @@ async def phone_call(websocket: WebSocket, call_id: UUID) -> None:
         if parameters.get("kind") == "third_party":
             if errand := outbound.get(str(call_id)):
                 line = errand.prepare_line()
-                await openings.say(line, websocket, serializer, PHONE_AUDIO, OPENING_TO_PLACES)
+                opening = await openings.say(
+                    line, websocket, serializer, PHONE_AUDIO, OPENING_TO_PLACES
+                )
+                opened = time.monotonic()
                 line.save(store.update("calls", {"id": line.id}, stream_id))
-                await run_outbound_call(errand, outbound, transport, PHONE_AUDIO, settings)
+                recorder = await _recorder(websocket.app.state, line, PHONE_AUDIO, opening, opened)
+                await run_outbound_call(
+                    errand, outbound, transport, PHONE_AUDIO, settings, recorder=recorder
+                )
             else:  # The elder hung up while it was ringing.
                 await _close(websocket, _REJECTED)
             return
@@ -250,7 +267,8 @@ async def phone_call(websocket: WebSocket, call_id: UUID) -> None:
             panels=websocket.app.state.panels,
             by_phone=True,
         )
-        await openings.say(call, websocket, serializer, PHONE_AUDIO, OPENING)
+        opening = await openings.say(call, websocket, serializer, PHONE_AUDIO, OPENING)
+        opened = time.monotonic()
         call.save(store.update("calls", {"id": call.id}, stream_id))
         state = websocket.app.state
         if SESSION_ID.fullmatch(session_id := parameters.get("session_id", "")):
@@ -258,16 +276,17 @@ async def phone_call(websocket: WebSocket, call_id: UUID) -> None:
             call.session_id = session_id
             call.elder_id = await visitor_elder(store, settings, session_id)
             await store.update("calls", {"id": call.id}, {"elder_id": call.elder_id})
-            if recordings := state.recordings:
-                call.delete_recordings = partial(recordings.delete_all, call.elder_id)
         else:
             serializer.keypad = Keypad(
                 call, state.link_codes, partial(end_browser_calls, state, call)
             )
+        recorder = await _recorder(state, call, PHONE_AUDIO, opening, opened)
         state.elder_calls[call.id] = call
         await end_browser_calls(state, call)
         try:
-            await run_elder_call(call, transport, PHONE_AUDIO, settings, outbound)
+            await run_elder_call(
+                call, transport, PHONE_AUDIO, settings, outbound, recorder=recorder
+            )
         finally:
             del state.elder_calls[call.id]
 

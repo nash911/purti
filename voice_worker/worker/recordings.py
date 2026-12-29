@@ -1,4 +1,4 @@
-"""Keeps the sound of browser calls in private Supabase storage, if RECORD_CALLS is on."""
+"""Keeps the sound of calls in private Supabase storage, if RECORD_CALLS is on."""
 
 import asyncio
 import io
@@ -24,7 +24,7 @@ from .state import Call
 logger = logging.getLogger(__name__)
 
 BUCKET = "call-recordings"
-_SAMPLE_RATE = 16000
+_SAMPLE_RATE = 24000  # As clear as Purti's voice is made.
 _PART_SECONDS = 60  # Short parts keep files small, and little is lost if a call breaks off.
 _PART_BYTES = _SAMPLE_RATE * 2 * _PART_SECONDS
 _JITTER_BYTES = _SAMPLE_RATE * 2 // 5  # A smaller gap in the audio sent is not a pause.
@@ -62,11 +62,11 @@ def create_recordings(settings: Settings) -> Recordings | None:
 
 
 class Recorder(FrameProcessor):
-    """Records the caller on the left and Purti on the right. Goes after the transport output.
+    """Records the other person on the left and Purti on the right, after the transport output.
 
     Pipecat's own recorder adds silence whenever the caller's audio arrives late, which leaves
-    gaps inside words. A browser sends every moment of sound, only sometimes late, so here it is
-    simply joined up. Purti's audio is placed at the time it was played.
+    gaps inside words. Browsers and Twilio send every moment of sound, only sometimes late, so
+    here it is simply joined up. Purti's audio is placed at the time it was played.
     """
 
     def __init__(self, call: Call, recordings: Recordings):
@@ -129,9 +129,14 @@ class Recorder(FrameProcessor):
         self._call.save(_save(self._call, self._recordings, path, _wav(audio, _SAMPLE_RATE, 2)))
 
 
+def _is_forgotten(call: Call) -> bool:
+    # A call to a place belongs to the elder it is made for.
+    return call.forget or (call.other_line is not None and call.other_line.forget)
+
+
 async def _save(call: Call, recordings: Recordings, path: str, audio: bytes) -> None:
     for attempt in range(1, _ATTEMPTS + 1):
-        if call.forget:
+        if _is_forgotten(call):
             return
         try:
             await recordings.save(path, audio)
@@ -139,7 +144,7 @@ async def _save(call: Call, recordings: Recordings, path: str, audio: bytes) -> 
         except httpx.HTTPError as error:
             logger.warning("Could not save a recording: %s", type(error).__name__)
             await asyncio.sleep(attempt)
-    if call.forget:  # They asked during the upload.
+    if _is_forgotten(call):  # They asked during the upload.
         await recordings.delete_all(call.elder_id)
 
 
