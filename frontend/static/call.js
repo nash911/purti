@@ -6,6 +6,9 @@ const PLAYBACK_RATE = 24000;
 
 const button = document.getElementById("call");
 const languageSelect = document.getElementById("language");
+const languages = [...document.querySelectorAll("#languages button")];
+const barName = document.getElementById("bar-name");
+const barEnd = document.getElementById("bar-end");
 const nameInput = document.getElementById("name");
 const recordedNotice = document.getElementById("recorded");
 const demoNotice = document.getElementById("demo");
@@ -116,6 +119,9 @@ function showVisitor() {
   const busy = call !== null;
   if (visitor.name) nameInput.value = visitor.name;
   nameInput.disabled = busy || visitor.name !== "";
+  barName.textContent = nameInput.value.trim() || "You";
+  barEnd.hidden = !busy;
+  languages.forEach((choice) => (choice.disabled = busy));
   recordedNotice.hidden = !visitor.recorded;
   demoNotice.hidden = !visitor.demo;
   forgetButton.hidden = !visitor.remembered;
@@ -191,6 +197,8 @@ function endCall(message) {
   button.textContent = "Call the agent";
   button.disabled = false;
   languageSelect.disabled = false;
+  showLanguage(languageSelect.value);
+  document.dispatchEvent(new CustomEvent("purti:form", { detail: { open: false } }));
   loadVisitor();
 }
 
@@ -199,8 +207,22 @@ forgetButton.addEventListener("click", forgetMe);
 document.addEventListener("purti:remembered", loadVisitor);
 document.addEventListener("purti:linked", loadVisitor);
 languageSelect.addEventListener("change", showExamples);
+barEnd.addEventListener("click", () => call && endCall("Call ended."));
+document.addEventListener("purti:language", ({ detail }) => call && showLanguage(detail));
+languages.forEach((choice) =>
+  choice.addEventListener("click", () => {
+    languageSelect.value = choice.dataset.language;
+    showExamples();
+  }),
+);
+
+// Before a call, the language to start in. During one, the language that Purti speaks now.
+function showLanguage(language) {
+  languages.forEach((choice) => choice.setAttribute("aria-pressed", String(choice.dataset.language === language)));
+}
 
 function showExamples() {
+  showLanguage(languageSelect.value);
   examples.lang = languageSelect.value;
   examples.replaceChildren(
     ...EXAMPLES[languageSelect.value].map((example) => {

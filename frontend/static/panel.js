@@ -53,20 +53,27 @@ function make(tag, className, text) {
   return element;
 }
 
+// Stay at the newest line, however it or the list changes in size, unless they have scrolled up.
+let following = true;
+const follow = () => following && (events.scrollTop = events.scrollHeight);
+events.addEventListener("scroll", () => {
+  following = events.scrollHeight - events.scrollTop - events.clientHeight < 80;
+});
+new MutationObserver(follow).observe(events, { childList: true, subtree: true });
+new ResizeObserver(follow).observe(events);
+
 function add(className, ...children) {
   const item = make("li", className);
   item.append(...children);
-  const atEnd = events.scrollHeight - events.scrollTop - events.clientHeight < 80;
   events.append(item);
   empty.hidden = true;
-  if (atEnd) events.scrollTop = events.scrollHeight;
   return item;
 }
 
 function speech(className, speaker, { text, language }) {
   const words = make("span", "", text);
   if (language) words.lang = language;
-  add(className, make("span", "speaker", speaker), words);
+  add(className, make("span", "speaker", speaker), words).words = text;
 }
 
 function setPhone(state, text) {
@@ -98,16 +105,36 @@ function notice({ text, payload, language }) {
   }
 }
 
+// Its translation arrives a moment after the words themselves.
+function subtitle({ payload }) {
+  const lines = [...events.querySelectorAll("li")].reverse();
+  const line = lines.find((item) => item.words === payload.of && !item.querySelector(".english"));
+  if (!line) return;
+  const words = make("span", "english", payload.english);
+  words.lang = "en";
+  line.append(words);
+}
+
+const showForm = (detail) => document.dispatchEvent(new CustomEvent("purti:form", { detail }));
+
 const SHOW = {
+  form: ({ payload }) => showForm(payload),
+  in_english: subtitle,
   call_started: ({ payload }) => payload.third_party || add("mark", make("span", "", "Call started")),
   call_ended: ({ payload }) => {
     // Purti may have called their phone from this page, or have been asked to forget them.
     if (!payload.third_party) document.dispatchEvent(new Event("purti:remembered"));
     if (payload.third_party) setPhone("idle", `The call to ${place} has ended`);
-    else add("mark", make("span", "", "Call ended"));
+    else {
+      add("mark", make("span", "", "Call ended"));
+      showForm({ open: false });
+    }
   },
   user_transcript: (event) => speech("you", "You", event),
-  agent_transcript: (event) => speech("purti", "Purti", event),
+  agent_transcript: (event) => {
+    speech("purti", "Purti", event);
+    document.dispatchEvent(new CustomEvent("purti:language", { detail: event.language }));
+  },
   third_party_speech: (event) => speech("place", place, event),
   agent_to_third_party: (event) => speech("place purti", `Purti to ${place}`, event),
   tool_call: ({ text, payload }) => {
@@ -201,6 +228,7 @@ export function clearPanel() {
   events.replaceChildren();
   for (const name in running) delete running[name];
   empty.hidden = false;
+  showForm({ open: false });
   setPhone("idle", "No phone call at the moment");
 }
 

@@ -18,7 +18,7 @@ from purti_shared.models import CallEvent, Language
 from purti_shared.sarvam_speech import synthesize
 from purti_shared.web_text import text_of
 
-from .form_filling import FormGuide
+from .form_filling import FormGuide, on_the_page
 from .language import language_of
 from .memory import visitor_elder, with_summary
 from .state import Call
@@ -119,6 +119,7 @@ async def _explain(
     if call:
         call.papers.insert(0, with_summary(found.action_required, text))
         call.form = FormGuide(boxes) if boxes else None
+        call.show("form", on_the_page(call.form))
         call.paper_news, call.paper_news_given = _news(found, bool(boxes)), False
         call.journal.append(f"[They shared a notice on the page. {found.plain_summary}]")
     if call is None or not call.forget:

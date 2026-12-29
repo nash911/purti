@@ -25,6 +25,9 @@ class Panels:
     def __init__(self) -> None:
         self._pages: dict[str, set[asyncio.Queue]] = defaultdict(set)
 
+    def is_watched(self, session_id: str) -> bool:
+        return bool(self._pages.get(session_id))
+
     def show(self, session_id: str, message: dict[str, Any] | bytes) -> None:
         for waiting in self._pages.get(session_id, ()):
             try:

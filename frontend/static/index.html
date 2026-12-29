@@ -10,12 +10,27 @@
 </head>
 <body>
   <header>
-    <h1>Purti</h1>
-    <p class="tagline">Get everyday tasks done, just by talking.</p>
+    <div class="top">
+      <div class="brand">
+        <svg class="logo" viewBox="0 0 50 50" aria-hidden="true"><rect width="50" height="50" rx="13"/><path d="M12 20v10M18.5 15v20M25 10v30M31.5 15v20M38 20v10"/></svg>
+        <h1>Purti</h1>
+        <p class="tagline">Get everyday tasks done,<br>just by talking.</p>
+      </div>
+      <div id="languages" role="group" aria-label="Language">
+        <button type="button" data-language="kn-IN" lang="kn">ಕನ್ನಡ</button>
+        <button type="button" data-language="hi-IN" lang="hi">हिन्दी</button>
+        <button type="button" data-language="en-IN" lang="en">English</button>
+      </div>
+    </div>
     <p class="about">A voice assistant for Indian seniors. It explains official notices, looks things up and makes phone calls, in Kannada, Hindi and Indian English.</p>
   </header>
 
   <main>
+    <div class="card bar">
+      <p><strong id="bar-name">You</strong> · <span class="connected">connected</span></p>
+      <p>Show Purti a notice <strong id="form-file"></strong></p>
+      <button id="bar-end" type="button">End call</button>
+    </div>
     <div class="controls">
       <p id="demo" class="banner" hidden><strong>This is a demo version.</strong> When Purti phones a clinic, shop or office, the call goes to the developer, who plays the person there. Nothing is really booked or ordered.</p>
       <section class="card call" aria-labelledby="call-title">
@@ -102,6 +117,15 @@
       <p id="phone" class="phone" data-state="idle" role="status">No phone call at the moment</p>
       <ol id="events" aria-label="What is happening"></ol>
       <p id="empty" class="note">The conversation appears here, with everything Purti looks up and every call it makes. When Purti phones a place, you can listen in.</p>
+    </section>
+
+    <section id="form-view" class="card form-view" aria-label="The form you are filling in" hidden>
+      <div id="form-sheet" class="sheet">
+        <canvas id="form-page" hidden></canvas>
+        <img id="form-picture" alt="The form you shared" hidden>
+        <div id="form-marker" hidden></div>
+      </div>
+      <div id="form-box" class="box" aria-live="polite" hidden></div>
     </section>
   </main>
   <script src="/config.js"></script>

@@ -5,6 +5,7 @@ import logging
 import re
 from collections import Counter
 from dataclasses import dataclass, field, replace
+from typing import Any
 
 from purti_shared.config import Settings
 from purti_shared.forms import Box
@@ -577,6 +578,33 @@ def about_the_form(guide: FormGuide) -> str:
         + _NONE_LEFT * guide.none_left
         + _MIXED_UNITS * (guide.mixes_units and not guide.worth)
     )
+
+
+def on_the_page(guide: FormGuide | None, said: str = "") -> dict[str, Any]:
+    """What the page shows of the form, once Purti has said this about it."""
+    if guide is None or guide.finished or (guide.helping and not guide.talking_of_it):
+        return {"open": False}
+    if not guide.helping:
+        return {"open": True}
+    box = guide.boxes[guide.at]
+    # What Purti knows of their amount names only the range that has it.
+    named = [choice for choice in box.choices if f'"{choice}"' in guide.worth]
+    if not named and "?" not in said:  # With a question, they are still to choose.
+        said = re.sub("[“”]", '"', said)
+        named = [choice for choice in box.choices if f'"{choice}"' in said]
+    return {
+        "open": True,
+        "box": {
+            "number": guide.number_of(guide.at),
+            "label": box.label,
+            "which": box.which,
+            "choices": box.choices,
+            "parts": box.parts,
+            "tick": named[0] if len(named) == 1 else "",
+        },
+        "at": guide.at,  # The page finds each box by its place among the others.
+        "boxes": [{"label": one.label, "lines": one.choices + one.parts} for one in guide.boxes],
+    }
 
 
 def _about_the_box_before(guide: FormGuide) -> str:

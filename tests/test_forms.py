@@ -9,7 +9,7 @@ from purti_shared.document_ai import AS_PRINTED, PAGE_BREAK
 from purti_shared.forms import Box, read_form
 from worker import amounts, form_filling
 from worker.amounts import range_of
-from worker.form_filling import FormGuide, about_the_form, follow
+from worker.form_filling import FormGuide, about_the_form, follow, on_the_page
 from worker.session import papers_of, reminder
 from worker.state import Call
 
@@ -310,3 +310,32 @@ def test_a_box_without_a_number_is_never_given_one():
 def test_purti_offers_help_and_knows_when_a_form_is_done():
     assert "one box at a time" in about_the_form(FormGuide(guide(0, set()).boxes))
     assert "every box" in about_the_form(guide(4, {0, 1, 2, 3, 4}))
+
+
+def test_the_page_shows_the_box_they_are_at():
+    income = Box(label="Income", choices=["Less than 25 000", "More than 25 000"])
+    form = FormGuide([income, Box(label="Name"), Box(label="Name")])
+    assert on_the_page(form) == {"open": True}  # They have not asked for help with it yet.
+    form.helping = form.talking_of_it = True
+    assert on_the_page(form)["box"]["tick"] == ""
+    form.at = 2
+    shown = on_the_page(form)
+    assert (shown["box"]["label"], shown["at"], len(shown["boxes"])) == ("Name", 2, 3)
+    form.talking_of_it = False
+    assert on_the_page(form) == on_the_page(None) == {"open": False}
+
+
+@pytest.mark.parametrize(
+    ("said", "worth", "tick"),
+    [
+        ('Please tick "Less than 25 000".', "", "Less than 25 000"),
+        ("Please tick “More than 25 000”.", "", "More than 25 000"),
+        ('Is it "Less than 25 000"?', "", ""),
+        ('"Less than 25 000" or "More than 25 000", whichever is right.', "", ""),
+        ("Tick the first one.", 'It falls into "Less than 25 000", so', "Less than 25 000"),
+    ],
+)
+def test_a_choice_is_marked_only_once_it_is_clear(said, worth, tick):
+    box = Box(label="Income", choices=["Less than 25 000", "More than 25 000"])
+    form = FormGuide([box], helping=True, talking_of_it=True, worth=worth)
+    assert on_the_page(form, said)["box"]["tick"] == tick

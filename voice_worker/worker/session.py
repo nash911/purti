@@ -28,6 +28,7 @@ from purti_shared.config import Settings
 from purti_shared.documents import LANGUAGE_NAMES, MAX_DOCUMENT_CHARS
 from purti_shared.llm import chat
 from purti_shared.models import EventType, Language, Speaker
+from purti_shared.sarvam_translate import translate
 
 from .agent import LiteLLMService
 from .amounts import rates_of_today
@@ -43,7 +44,7 @@ from .checks import (
     unkept_promise,
 )
 from .clock import clock_time
-from .form_filling import FormGuide, about_the_form, follow
+from .form_filling import FormGuide, about_the_form, follow, on_the_page
 from .language import (
     ARE_YOU_THERE,
     ASK_THEIR_NAME,
@@ -111,6 +112,7 @@ _TIMES_TO_ASK_IF_THERE = 2
 # People answering a business call reply faster than an elder who is thinking.
 _THIRD_PARTY_PAUSES = Pauses(finished=0.6, unfinished=1.5)
 _NAME_CHECK_SECONDS = 1.5  # Only for the turn in which they give their name.
+_SUBTITLE_SECONDS = 8
 _FORM_CHECK_SECONDS = 3  # Only while they fill in a form. To find another box takes the longest.
 _LANGUAGE_CHECK_SECONDS = 0.5  # Longer than the pause itself. If it is slow, do not wait.
 # After this many answers, an errand should be wrapping up.
@@ -212,6 +214,23 @@ async def _look_for_a_form(call: Call, settings: Settings) -> None:
     if boxes and call.papers and call.papers[0] is paper:
         call.form = FormGuide(boxes)
         await rates_of_today()
+
+
+# Its name is a word too, so only where Purti says who it is.
+_I_AM = re.compile(r"((?:मैं|ನಾನು)\s+)(?:पूर्ति|ಪೂರ್ತಿ)")
+
+
+async def _show_in_english(call: Call, settings: Settings, text: str, language: Language) -> None:
+    """For those who watch the live view and cannot read Kannada or Hindi."""
+    if language == "en-IN":
+        return
+    try:
+        async with asyncio.timeout(_SUBTITLE_SECONDS):
+            english = await translate(settings, _I_AM.sub("\\1Purti", text), "en-IN", language)
+    except Exception as error:
+        logger.warning("No subtitle for the live view: %s", type(error).__name__)
+        return
+    call.show("in_english", {"of": text, "english": english})
 
 
 _WORDS_OF_A_LETTER = 20  # Fewer are never a letter that someone reads aloud.
@@ -1121,6 +1140,8 @@ async def _converse(
         message = {"type": "transcript", "speaker": speaker, "text": text, "language": language}
         await worker.queue_frame(OutputTransportMessageUrgentFrame(message=message))
         call.record(event_type, speaker, text, language)
+        if call.panels and call.panels.is_watched(call.session_id) and not text.isascii():
+            call.save(_show_in_english(call, settings, text, language))
 
     async def run_tool(params: FunctionCallParams) -> None:
         name = params.function_name
@@ -1280,6 +1301,8 @@ async def _converse(
     async def on_agent_started(_aggregator) -> None:
         nonlocal their_turn
         their_turn = False
+        if roles is ELDER:
+            call.show("form", on_the_page(call.form))
 
     @parts.aggregators.assistant().event_handler("on_assistant_turn_stopped")
     async def on_agent_turn(_aggregator, message) -> None:
@@ -1287,6 +1310,8 @@ async def _converse(
         if message.content.strip() and call.paper_news_given:
             call.paper_news, call.paper_news_given = "", False
         await record(roles.said, "agent", message.content, parts.voice.language)
+        if roles is ELDER and call.form:
+            call.show("form", on_the_page(call.form, message.content))
         if after_reply and message.content:
             call.save(after_reply())
 

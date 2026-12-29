@@ -1,4 +1,5 @@
 // Notices shared on the page: a sample, a file, or a link.
+import { keepPaper } from "/form.js";
 import { allowSound } from "/panel.js";
 import { visitorRequest } from "/session.js";
 
@@ -58,7 +59,9 @@ document.getElementById("samples").addEventListener("click", ({ target }) => {
   share(async (query) => {
     const file = await fetch(`/samples/${sample}.pdf`);
     if (!file.ok) throw new Error(`HTTP ${file.status}`);
-    return sendFile(await file.blob(), "sample")(query);
+    const paper = await file.blob();
+    keepPaper(paper, `${sample}.pdf`);
+    return sendFile(paper, "sample")(query);
   });
 });
 
@@ -68,6 +71,7 @@ fileInput.addEventListener("change", async () => {
   if (file.size > LARGEST) {
     status.textContent = "That file is too large. The limit is 10 MB.";
   } else {
+    keepPaper(file, file.name);
     await share(sendFile(file, "upload"));
   }
   fileInput.value = "";
@@ -75,6 +79,7 @@ fileInput.addEventListener("change", async () => {
 
 linkForm.addEventListener("submit", (event) => {
   event.preventDefault();
+  keepPaper(null);
   share((query) =>
     visitorRequest(`/notices/link${query}`, {
       method: "POST",

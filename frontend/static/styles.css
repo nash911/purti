@@ -1,3 +1,17 @@
+@font-face {
+  font-family: Manrope;
+  src: url("/vendor/manrope.woff2") format("woff2");
+  font-weight: 200 800;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Source Serif 4";
+  src: url("/vendor/source-serif-4.woff2") format("woff2");
+  font-weight: 200 900;
+  font-display: swap;
+}
+
 :root {
   color-scheme: light dark;
   --bg: #fbf7f0;
@@ -38,7 +52,7 @@ body {
   padding: 1.5rem;
   background: var(--bg);
   color: var(--text);
-  font: 1.125rem/1.55 system-ui, "Noto Sans Kannada", "Noto Sans Devanagari", sans-serif;
+  font: 1.125rem/1.55 Manrope, "Noto Sans Kannada", "Noto Sans Devanagari", system-ui, sans-serif;
 }
 
 header,
@@ -49,6 +63,7 @@ main {
 
 h1 {
   margin: 0;
+  font-family: "Source Serif 4", serif;
   font-size: 3rem;
   line-height: 1.1;
   color: var(--accent);
@@ -64,9 +79,198 @@ h3 {
   font-size: 1rem;
 }
 
+.top,
+.brand,
+#languages,
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+
+.top {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+
+.logo {
+  width: 3.1rem;
+  fill: var(--accent);
+  stroke: var(--bg);
+  stroke-width: 3.6;
+  stroke-linecap: round;
+}
+
+.logo rect {
+  stroke: none;
+}
+
 .tagline {
-  margin: 0.25rem 0 0;
-  font-size: 1.35rem;
+  margin: 0;
+  padding-left: 1rem;
+  border-left: 1px solid var(--line);
+  color: var(--muted);
+  line-height: 1.3;
+}
+
+#languages {
+  gap: 0.4rem;
+}
+
+#languages button {
+  padding: 0.4rem 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: 2rem;
+  background: var(--card);
+  color: var(--muted);
+  font-size: 1rem;
+  font-weight: 500;
+  opacity: 1;
+}
+
+#languages [aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--bg);
+}
+
+.bar {
+  display: none;
+  justify-content: space-between;
+  padding: 0.5rem 1rem;
+}
+
+.bar p {
+  margin: 0;
+}
+
+.bar .connected {
+  color: var(--place);
+}
+
+.bar button {
+  padding: 0.4rem 1rem;
+}
+
+#form-file {
+  margin-left: 0.5rem;
+  padding: 0.25rem 0.6rem;
+  border-radius: 0.4rem;
+  background: var(--soft);
+  color: var(--accent);
+  overflow-wrap: anywhere;
+}
+
+body:has(.filling) .about {
+  display: none;
+}
+
+body:has(.filling) .top {
+  margin-bottom: 1rem;
+}
+
+/* The form and the conversation come before everything else. */
+.filling .controls {
+  order: 1;
+}
+
+.filling .bar {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.form-view {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  overflow-y: auto;
+}
+
+.sheet {
+  position: relative;
+  flex: 1 1 11rem;
+  min-height: 11rem;
+  max-height: 24rem;
+  overflow: auto;
+  border: 1px solid var(--line);
+  background: #fff;
+}
+
+.sheet canvas,
+.sheet img {
+  display: block;
+  width: 100%;
+}
+
+#form-marker {
+  position: absolute;
+  border: 3px solid #9a3b1b;
+  border-radius: 0.4rem;
+  background: rgb(223 123 80 / 14%);
+  transition: all 0.3s;
+}
+
+.box {
+  flex: none;
+  padding: 0.75rem 1rem;
+  border: 2px solid var(--accent);
+  border-radius: 0.75rem;
+}
+
+.box h3 {
+  margin: 0;
+  font-size: 1.2rem;
+}
+
+.box ul {
+  margin: 0.5rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.box li {
+  padding: 0.2rem 0.6rem;
+  border-radius: 0.4rem;
+}
+
+.box .note {
+  margin: 0.4rem 0 0;
+}
+
+.choices li {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+}
+
+.choices li::before {
+  content: "";
+  flex: none;
+  width: 1.1rem;
+  height: 1.1rem;
+  border: 2px solid var(--muted);
+  border-radius: 0.2rem;
+}
+
+.choices .tick {
+  background: var(--soft);
+  font-weight: 700;
+}
+
+.choices .tick::before {
+  border-color: var(--accent);
+}
+
+.tick strong {
+  margin-left: auto;
+  color: var(--accent);
+  font-size: 0.95rem;
+  white-space: nowrap;
+}
+
+.lines li {
+  border-bottom: 1px solid var(--muted);
+  border-radius: 0;
 }
 
 .about {
@@ -95,6 +299,22 @@ main {
     position: sticky;
     top: 1.5rem;
     height: calc(100vh - 3rem);
+  }
+
+  /* The conversation beside the form, with everything else below them. */
+  main.filling {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .filling .bar,
+  .filling .controls {
+    grid-column: 1 / -1;
+  }
+
+  .filling .live,
+  .filling .form-view {
+    position: static;
+    height: max(32rem, calc(100vh - 13rem));
   }
 }
 
@@ -307,6 +527,12 @@ button:disabled {
   font-size: 0.9rem;
 }
 
+.english {
+  display: block;
+  color: var(--muted);
+  font-size: 0.95rem;
+}
+
 .purti > .speaker {
   color: var(--accent);
 }
@@ -400,5 +626,19 @@ button:disabled {
 @media (max-width: 30rem) {
   body {
     padding: 1rem;
+  }
+}
+
+@media (max-width: 60rem) {
+  .filling .form-view {
+    order: -1;
+  }
+
+  .filling .bar {
+    order: -2;
+  }
+
+  .filling .live {
+    max-height: 32rem;
   }
 }
